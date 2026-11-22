@@ -250,7 +250,8 @@ int GraphicsConstraintProvider::BuildConstraints(BufferDescriptor desc, BufferCo
     tile_enabled = IsTileRendered(snap_format);
     unsigned int aligned_w, aligned_h = 0;
     if (format_data.bits_per_pixel % 8 != 0)
-      DLOGW("Bpp is float: %f", static_cast<float>(format_data.bits_per_pixel) / 8.0f);
+      DLOGD_IF(enable_logs, "Bpp is float: %f",
+               static_cast<float>(format_data.bits_per_pixel) / 8.0f);
 
     if (IsRgb(snap_format) && IsAstc(snap_format)) {
       plane_layout.stride.horizontal_stride = desc.width;
