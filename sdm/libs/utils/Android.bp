@@ -2,6 +2,7 @@
 cc_library_shared {
 
     name: "libsdmutils",
+    installable: false,
     defaults: ["qtidisplay_defaults"],
     sanitize: {
         integer_overflow: true,

@@ -1,6 +1,7 @@
 cc_library_shared {
 
     name: "libdrmutils",
+    installable: false,
     defaults: ["qtidisplay_defaults"],
     sanitize: {
         integer_overflow: true,
