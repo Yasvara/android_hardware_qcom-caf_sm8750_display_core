@@ -1209,8 +1209,16 @@ DisplayError SDMDisplay::GetColorModes(uint32_t *out_num_modes,
 
 DisplayError SDMDisplay::getDisplayDecorationSupport(uint32_t *format,
                                                      uint32_t *alpha) {
-  // ScreenDecoration layers supported even if RC HW is disabled since its
-  // coming from framework and is independent of RC HW support.
+  // Only advertise R_8 (A8) display decoration support when hardware rounded
+  // corners (HW RC) are enabled. Without HW RC, SystemUI allocates a
+  // full-screen A8 ScreenDecorHwcOverlay that forces CLIENT composition.
+  int enable_rounded_corner = 0;
+  SDMDebugHandler::Get()->GetProperty(ENABLE_ROUNDED_CORNER,
+                                      &enable_rounded_corner);
+  if (enable_rounded_corner != 1) {
+    return kErrorNotSupported;
+  }
+
   *format = static_cast<uint32_t>(SDMPixelFormat::PIXEL_FORMAT_R_8);
   *alpha = static_cast<uint32_t>(SDMAlphaInterpretation::COVERAGE);
 
