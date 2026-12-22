@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 
 #include "SnapHandleInternal.h"
+#include "yasvara_snap_handle_rs.h"
 #include <array>
 #include <fcntl.h>
 
 namespace snapalloc {
+
+static_assert(sizeof(SnapHandle) == sizeof(YasSnapHandleHeader),
+              "SnapHandle header ABI mismatch with YasSnapHandleHeader");
 
 struct SnapHandleInternal::FdPair {
   int fd;
@@ -175,36 +179,24 @@ std::vector<SnapHandleInternal::FdPair> SnapHandleInternal::getFds() {
 
 SnapHandleInternal *SnapHandleInternal::CreateViewHandle(uint32_t view) {
   int N = getN();
-
-  if (N > 2) {
-    DLOGE("Unsupported meta handle of N %d", N);
-    return nullptr;
-  }
-
-  int view_index = -1;
-  switch (view) {
-    case PRIV_VIEW_MASK_PRIMARY:
-      view_index = 0;
-      break;
-    case PRIV_VIEW_MASK_SECONDARY:
-      view_index = 1;
-      break;
-    default:
-      DLOGE("Unsupported view mask %d", view);
-      return nullptr;
-  }
-
-  if (view_index >= N) {
-    DLOGE("Meta Handle doesn't contain the requested view %d", view);
+  int view_index = yas_snap_handle_resolve_view(
+      num_fds, static_cast<int32_t>(sizeof(FdPair) / sizeof(int)), view);
+  if (view_index < 0) {
+    DLOGE("Unsupported meta handle N(%d) or view mask %u", N, view);
     return nullptr;
   }
 
   size_t handle_size = sizeof(SnapHandleProperties) + sizeof(FdPair) + sizeof(SnapHandle);
   SnapHandleData<1> *view_handle = static_cast<SnapHandleData<1> *>(malloc(handle_size));
+  if (!view_handle) {
+    DLOGE("Failed to allocate view handle");
+    return nullptr;
+  }
 
-  view_handle->num_ints = SnapHandleData<1>::getExpectedNumInts();
-  view_handle->num_fds = SnapHandleData<1>::getExpectedNumFds();
-  view_handle->version = static_cast<int>(sizeof(SnapHandle));
+  yas_snap_handle_init_header(reinterpret_cast<YasSnapHandleHeader *>(view_handle),
+                              static_cast<int32_t>(sizeof(SnapHandle)),
+                              SnapHandleData<1>::getExpectedNumFds(),
+                              SnapHandleData<1>::getExpectedNumInts());
 
   switch (N) {
     case 2:
@@ -213,8 +205,10 @@ SnapHandleInternal *SnapHandleInternal::CreateViewHandle(uint32_t view) {
       view_handle->getFdPair(0).fd_metadata =
           fcntl(static_cast<SnapHandleData<2> *>(this)->getFdPair(view_index).fd_metadata,
                 F_DUPFD_CLOEXEC, 0);
-      view_handle->getProperties(0) =
-          static_cast<SnapHandleData<2> *>(this)->getProperties(view_index);
+      yas_snap_handle_copy_neon(
+          &view_handle->getProperties(0),
+          &static_cast<SnapHandleData<2> *>(this)->getProperties(view_index),
+          sizeof(SnapHandleProperties));
       break;
     default:
       DLOGE("Unsupported Meta Handle");
@@ -226,7 +220,7 @@ SnapHandleInternal *SnapHandleInternal::CreateViewHandle(uint32_t view) {
 }
 
 int SnapHandleInternal::getN() {
-  return num_fds / (sizeof(FdPair) / sizeof(int));
+  return yas_snap_handle_get_n(num_fds, static_cast<int32_t>(sizeof(FdPair) / sizeof(int)));
 }
 
 SnapHandleInternal::FdPair &SnapHandleInternal::currentFdPair() {
@@ -261,32 +255,13 @@ int SnapHandleInternal::validate(SnapHandle *h) {
     return -1;
   }
 
-  SnapHandleInternal *ih = static_cast<SnapHandleInternal *>(h);
-  const int n = ih->getN();
-
-  if (n == 1) {
-    if (ih->num_fds != SnapHandleData<1>::getExpectedNumFds() ||
-        ih->num_ints != SnapHandleData<1>::getExpectedNumInts()) {
-      DLOGE(
-          "Invalid SnapHandleInternal (at %p): ver(%d) N(%d) Expected ints: (%d) Actual ints:(%d) "
-          "Expected fds: (%d) Actual fds:(%d) ",
-          h, h->version, n, SnapHandleData<1>::getExpectedNumInts(), h->num_ints,
-          SnapHandleData<1>::getExpectedNumFds(), h->num_fds);
-      return -1;
-    }
-  } else if (n == 2) {
-    if (ih->num_fds != SnapHandleData<2>::getExpectedNumFds() ||
-        ih->num_ints != SnapHandleData<2>::getExpectedNumInts()) {
-      DLOGE(
-          "Invalid SnapHandleInternal (at %p): ver(%d) N(%d) Expected ints: (%d) Actual ints:(%d) "
-          "Expected fds: (%d) Actual fds:(%d) ",
-          h, h->version, n, SnapHandleData<2>::getExpectedNumInts(), h->num_ints,
-          SnapHandleData<2>::getExpectedNumFds(), h->num_fds);
-      return -1;
-    }
-  } else {
-    DLOGE("Invalid SnapHandleInternal (at %p): ver(%d) N(%d) ints(%d) fds(%d)", h, h->version, n,
-          h->num_ints, h->num_fds);
+  const int32_t rc = yas_snap_handle_validate_header(
+      reinterpret_cast<const YasSnapHandleHeader *>(h), static_cast<int32_t>(sizeof(SnapHandle)),
+      SnapHandleData<1>::getExpectedNumFds(), SnapHandleData<1>::getExpectedNumInts(), true);
+  if (rc < 0) {
+    const int n = static_cast<SnapHandleInternal *>(h)->getN();
+    DLOGE("Invalid SnapHandleInternal (at %p): rc(%d) ver(%d) N(%d) ints(%d) fds(%d)", h, rc,
+          h->version, n, h->num_ints, h->num_fds);
     return -1;
   }
   return 0;
@@ -300,10 +275,15 @@ SnapHandleInternal *SnapHandleInternal::createSingleHandle(
     unsigned custom_content_md_size) {
   size_t handle_size = sizeof(SnapHandleProperties) + sizeof(FdPair) + sizeof(SnapHandle);
   SnapHandleData<1> *h = static_cast<SnapHandleData<1> *>(malloc(handle_size));
+  if (!h) {
+    DLOGE("Failed to allocate single SnapHandle");
+    return nullptr;
+  }
 
-  h->num_ints = SnapHandleData<1>::getExpectedNumInts();
-  h->num_fds = SnapHandleData<1>::getExpectedNumFds();
-  h->version = static_cast<int>(sizeof(SnapHandle));
+  yas_snap_handle_init_header(reinterpret_cast<YasSnapHandleHeader *>(h),
+                              static_cast<int32_t>(sizeof(SnapHandle)),
+                              SnapHandleData<1>::getExpectedNumFds(),
+                              SnapHandleData<1>::getExpectedNumInts());
 
   FdPair &fd_primary = h->getFdPair(0);
   fd_primary.fd = fd;
@@ -326,10 +306,15 @@ SnapHandleInternal *SnapHandleInternal::createMultiviewHandle(
     unsigned custom_content_md_size) {
   size_t handle_size = ((sizeof(SnapHandleProperties) + sizeof(FdPair)) * 2 + sizeof(SnapHandle));
   SnapHandleData<2> *h = static_cast<SnapHandleData<2> *>(malloc(handle_size));
+  if (!h) {
+    DLOGE("Failed to allocate multiview SnapHandle");
+    return nullptr;
+  }
 
-  h->num_ints = SnapHandleData<2>::getExpectedNumInts();
-  h->num_fds = SnapHandleData<2>::getExpectedNumFds();
-  h->version = static_cast<int>(sizeof(SnapHandle));
+  yas_snap_handle_init_header(reinterpret_cast<YasSnapHandleHeader *>(h),
+                              static_cast<int32_t>(sizeof(SnapHandle)),
+                              SnapHandleData<2>::getExpectedNumFds(),
+                              SnapHandleData<2>::getExpectedNumInts());
 
   FdPair &fd_primary = h->getFdPair(0);
   fd_primary.fd = fd1;

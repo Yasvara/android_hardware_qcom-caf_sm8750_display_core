@@ -4,9 +4,18 @@
 #include "SnapMapper.h"
 #include <sync/sync.h>
 #include "SnapTypes.h"
+#include "yasvara_snap_core_rs.h"
 using ::snapalloc::Debug;
 
 namespace vendor::qti::hardware::display::snapalloc {
+
+namespace {
+
+inline bool IsValidSnapHandle(const SnapHandle &handle) {
+  return yasvara_snap_core_is_handle_valid(handle.num_fds, handle.num_ints) != 0;
+}
+
+}  // namespace
 
 SnapMapper::SnapMapper() {
   snap_alloc_core_ = ::snapalloc::SnapAllocCore::GetInstance();
@@ -49,14 +58,14 @@ Error SnapMapper::Lock(const SnapHandle &in_handle,
                        const vendor_qti_hardware_display_common_Fence &in_fence,
                        vendor_qti_hardware_display_common_Address *base_addr) {
   auto err = Error::NONE;
-  if (::snapalloc::isSnapHandleEmpty(const_cast<SnapHandle *>(&in_handle))) {
+  if (!IsValidSnapHandle(in_handle)) {
     return Error::BAD_BUFFER;
   }
 
   if (in_fence.fence_fd > 0) {
     WaitFenceFd(in_fence.fence_fd);
   }
-  uint64_t address;
+  uint64_t address = 0;
   err = snap_alloc_core_->Lock(const_cast<SnapHandle *>(&in_handle), in_usage, access_region,
                                &address);
   base_addr->addressPointer = address;
@@ -70,7 +79,7 @@ Error SnapMapper::Lock(const SnapHandle &in_handle,
 
 Error SnapMapper::Unlock(const SnapHandle &in_handle,
                          vendor_qti_hardware_display_common_Fence *fence) {
-  if (::snapalloc::isSnapHandleEmpty(const_cast<SnapHandle *>(&in_handle))) {
+  if (!IsValidSnapHandle(in_handle)) {
     return Error::BAD_BUFFER;
   }
   auto err = snap_alloc_core_->Unlock(const_cast<SnapHandle *>(&in_handle));
@@ -79,7 +88,7 @@ Error SnapMapper::Unlock(const SnapHandle &in_handle,
 }
 
 Error SnapMapper::FlushLockedBuffer(const SnapHandle &in_handle) {
-  if (::snapalloc::isSnapHandleEmpty(const_cast<SnapHandle *>(&in_handle))) {
+  if (!IsValidSnapHandle(in_handle)) {
     return Error::BAD_BUFFER;
   }
 
@@ -88,7 +97,7 @@ Error SnapMapper::FlushLockedBuffer(const SnapHandle &in_handle) {
 }
 
 Error SnapMapper::RereadLockedBuffer(const SnapHandle &in_handle) {
-  if (::snapalloc::isSnapHandleEmpty(const_cast<SnapHandle *>(&in_handle))) {
+  if (!IsValidSnapHandle(in_handle)) {
     return Error::BAD_BUFFER;
   }
 
@@ -98,7 +107,7 @@ Error SnapMapper::RereadLockedBuffer(const SnapHandle &in_handle) {
 
 Error SnapMapper::GetMetadata(const SnapHandle &in_handle,
                               vendor_qti_hardware_display_common_MetadataType in_type, void *out) {
-  if (::snapalloc::isSnapHandleEmpty(const_cast<SnapHandle *>(&in_handle))) {
+  if (!IsValidSnapHandle(in_handle)) {
     return Error::BAD_BUFFER;
   }
 
@@ -108,7 +117,7 @@ Error SnapMapper::GetMetadata(const SnapHandle &in_handle,
 
 Error SnapMapper::SetMetadata(const SnapHandle &in_handle,
                               vendor_qti_hardware_display_common_MetadataType in_type, void *in) {
-  if (::snapalloc::isSnapHandleEmpty(const_cast<SnapHandle *>(&in_handle))) {
+  if (!IsValidSnapHandle(in_handle)) {
     return Error::BAD_BUFFER;
   }
 
@@ -125,7 +134,7 @@ Error SnapMapper::GetFromBufferDescriptor(const BufferDescriptor &in_descriptor,
 
 Error SnapMapper::ValidateBufferSize(const SnapHandle &in_handle,
                                      const BufferDescriptor &in_descriptor) {
-  if (::snapalloc::isSnapHandleEmpty(const_cast<SnapHandle *>(&in_handle))) {
+  if (!IsValidSnapHandle(in_handle)) {
     return Error::BAD_BUFFER;
   }
 
@@ -148,7 +157,7 @@ Error SnapMapper::ListSupportedMetadataTypes() {
 }
 
 Error SnapMapper::GetMetadataState(const SnapHandle &in_handle, vendor_qti_hardware_display_common_MetadataType in_type, bool *out) {
-  if (::snapalloc::isSnapHandleEmpty(const_cast<SnapHandle *>(&in_handle))) {
+  if (!IsValidSnapHandle(in_handle)) {
     return Error::BAD_BUFFER;
   }
 

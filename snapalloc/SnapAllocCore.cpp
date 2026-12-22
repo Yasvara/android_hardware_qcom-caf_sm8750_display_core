@@ -23,7 +23,9 @@ std::mutex SnapAllocCore::snapalloc_core_mutex_;
 SnapAllocCore::~SnapAllocCore() {}
 
 SnapAllocCore::SnapAllocCore() : next_id_(0) {
+  yasvara_snap_core_registry_reset();
   handles_map_.clear();
+  overflow_count_.store(0, std::memory_order_relaxed);
   constraint_mgr_ = SnapConstraintManager::GetInstance();
   metadata_mgr_ = SnapMetadataManager::GetInstance();
   mem_alloc_intf_ = SnapMemAllocator::GetInstance();
@@ -166,10 +168,16 @@ SnapHandleInternal *SnapAllocCore::GetBufferFromHandleLocked(SnapHandle *hnd) {
   if (hnd == nullptr) {
     return nullptr;
   }
-  std::lock_guard<std::mutex> lock(handles_map_lock_);
-  auto it = handles_map_.find(hnd);
-  if (it != handles_map_.end()) {
-    return it->second;
+  YasvaraSnapCoreEntry entry{};
+  if (yasvara_snap_core_lookup(reinterpret_cast<uint64_t>(hnd), &entry) == YASVARA_SNAP_CORE_OK) {
+    return reinterpret_cast<SnapHandleInternal *>(entry.internal_handle);
+  }
+  if (overflow_count_.load(std::memory_order_acquire) > 0) {
+    std::lock_guard<std::mutex> lock(handles_map_lock_);
+    auto it = handles_map_.find(hnd);
+    if (it != handles_map_.end()) {
+      return it->second;
+    }
   }
 
   return nullptr;
@@ -200,24 +208,31 @@ Error SnapAllocCore::FreeBuffer(SnapHandleInternal *snap_hnd) {
 }
 
 Error SnapAllocCore::Retain(SnapHandle *hnd) {
+  if (hnd == nullptr) {
+    return ImportHandleLocked(hnd);
+  }
   auto err = Error::NONE;
-  std::lock_guard<std::mutex> lock(buffer_lock_);
-  auto buf = GetBufferFromHandleLocked(hnd);
+  std::lock_guard<std::mutex> lock(ShardMutex(hnd));
+  const uint64_t key = reinterpret_cast<uint64_t>(hnd);
+  YasvaraSnapCoreEntry entry{};
+  if (yasvara_snap_core_retain_existing(key, &entry) == YASVARA_SNAP_CORE_OK) {
+    auto *buf = reinterpret_cast<SnapHandleInternal *>(entry.internal_handle);
+    buf->IncRef();
+    DLOGD_IF(enable_logs, "%s: line %d buf %p id %lu increased ref count to %d", __FUNCTION__,
+             __LINE__, buf, buf->id(), buf->GetRefCount());
+    return Error::NONE;
+  }
+
+  auto *buf = GetBufferFromHandleLocked(hnd);
   if (buf != nullptr) {
     buf->IncRef();
     DLOGD_IF(enable_logs, "%s: line %d buf %p id %lu increased ref count to %d", __FUNCTION__,
              __LINE__, buf, buf->id(), buf->GetRefCount());
   } else {
     err = ImportHandleLocked(hnd);
-    DLOGD_IF(enable_logs, "%s: line %d: handles_map_ size %d", __FUNCTION__, __LINE__,
-             handles_map_.size());
+    DLOGD_IF(enable_logs, "%s: line %d: registry_len %u", __FUNCTION__, __LINE__,
+             yasvara_snap_core_registry_len());
   }
-  DLOGD_IF(enable_logs, "===============");
-
-  for (auto &entry : handles_map_) {
-    DLOGD_IF(enable_logs, "SnapAllocCore::Retain: handles_map: buf->id() %lu", entry.second->id());
-  }
-  DLOGD_IF(enable_logs, "===============");
   return err;
 }
 
@@ -227,30 +242,28 @@ Error SnapAllocCore::RetainViewBuffer(SnapHandle *meta_hnd, uint32_t view,
     return Error::BAD_BUFFER;
   }
 
-  auto err = Error::NONE;
-  std::lock_guard<std::mutex> lock(buffer_lock_);
-  auto buf = GetBufferFromHandleLocked(meta_hnd);
-  if (buf == nullptr) {
-    DLOGE("Retain MetaHandle before retaining auxillary view buffer");
-    return Error::UNSUPPORTED;
+  SnapHandle *view_handle = nullptr;
+  {
+    std::lock_guard<std::mutex> meta_lock(ShardMutex(meta_hnd));
+    auto buf = GetBufferFromHandleLocked(meta_hnd);
+    if (buf == nullptr) {
+      DLOGE("Retain MetaHandle before retaining auxillary view buffer");
+      return Error::UNSUPPORTED;
+    }
+
+    view_handle = buf->CreateViewHandle(view);
+    if (!view_handle) {
+      return Error::UNSUPPORTED;
+    }
   }
 
-  SnapHandle *view_handle = buf->CreateViewHandle(view);
-
-  if (!view_handle) {
-    return Error::UNSUPPORTED;
+  Error err = Error::NONE;
+  {
+    std::lock_guard<std::mutex> view_lock(ShardMutex(view_handle));
+    err = ImportHandleLocked(view_handle);
   }
-
-  err = ImportHandleLocked(view_handle);
-  DLOGD_IF(enable_logs, "%s: line %d: handles_map_ size %d", __FUNCTION__, __LINE__,
-           handles_map_.size());
-
-  DLOGD_IF(enable_logs, "===============");
-
-  for (auto &entry : handles_map_) {
-    DLOGD_IF(enable_logs, "SnapAllocCore::Retain: handles_map: buf->id %lu", entry.second->id());
-  }
-  DLOGD_IF(enable_logs, "===============");
+  DLOGD_IF(enable_logs, "%s: line %d: registry_len %u", __FUNCTION__, __LINE__,
+           yasvara_snap_core_registry_len());
   *out_view_handle = view_handle;
   return err;
 }
@@ -259,34 +272,48 @@ Error SnapAllocCore::Release(SnapHandle *hnd) {
   if (hnd == nullptr) {
     return Error::BAD_BUFFER;
   }
-  std::lock_guard<std::mutex> lock(buffer_lock_);
-  SnapHandleInternal *snap_hnd_cast = static_cast<SnapHandleInternal *>(hnd);
-  auto buf = GetBufferFromHandleLocked(hnd);
-  DLOGD_IF(enable_logs, "line %d snap_hnd_cast id %lu ref count %d vs buf ref count %d", __LINE__,
-           snap_hnd_cast->id(), snap_hnd_cast->GetRefCount(), buf->GetRefCount());
+  std::lock_guard<std::mutex> lock(ShardMutex(hnd));
+  const uint64_t key = reinterpret_cast<uint64_t>(hnd);
+  YasvaraSnapCoreEntry entry{};
+  int32_t st = yasvara_snap_core_release_dec(key, &entry);
+  if (st == YASVARA_SNAP_CORE_RELEASE_KEEP) {
+    auto *buf = reinterpret_cast<SnapHandleInternal *>(entry.internal_handle);
+    buf->DecRef();
+    DLOGD_IF(enable_logs, "Not freeing - ref count > 0; fd %d metadata_fd %d", buf->fd(),
+             buf->fd_metadata());
+    return Error::BUF_NOT_FREED;
+  }
+  if (st == YASVARA_SNAP_CORE_RELEASE_FREE) {
+    auto *buf = reinterpret_cast<SnapHandleInternal *>(entry.internal_handle);
+    buf->DecRef();
+    if (FreeBuffer(buf) == Error::NONE) {
+      yasvara_snap_core_evict(key);
+    } else {
+      DLOGE("Failed to free buffer %p", buf);
+      return Error::BAD_BUFFER;
+    }
+    DLOGD_IF(enable_logs, "%s: line %d: registry_len after freeing %u", __FUNCTION__, __LINE__,
+             yasvara_snap_core_registry_len());
+    return Error::NONE;
+  }
 
+  // Overflow fallback path (only reached when shard capacity was exceeded).
+  auto buf = GetBufferFromHandleLocked(hnd);
   if (buf == nullptr) {
     DLOGE("Could not find handle: %p", hnd);
     return Error::BAD_BUFFER;
   }
 
   if (buf->DecRef()) {
-    DLOGD_IF(enable_logs, "line %d snap_hnd_cast id %lu ref count %d vs buf ref count %d", __LINE__,
-             snap_hnd_cast->id(), snap_hnd_cast->GetRefCount(), buf->GetRefCount());
-
-    // TODO: buffer dump support
-    /*if (allocated_ >= hnd->size()) {
-      allocated_ -= hnd->size();
-    }*/
     if (FreeBuffer(buf) == Error::NONE) {
-      std::lock_guard<std::mutex> lock(handles_map_lock_);
-      handles_map_.erase(hnd);
+      std::lock_guard<std::mutex> map_lock(handles_map_lock_);
+      if (handles_map_.erase(hnd) > 0) {
+        overflow_count_.fetch_sub(1, std::memory_order_release);
+      }
     } else {
       DLOGE("Failed to free buffer %p", buf);
       return Error::BAD_BUFFER;
     }
-    DLOGD_IF(enable_logs, "%s: line %d: handles_map_ size after freeing  %d", __FUNCTION__,
-             __LINE__, handles_map_.size());
   } else {
     DLOGD_IF(enable_logs, "Not freeing - ref count > 0; fd %d metadata_fd %d", buf->fd(),
              buf->fd_metadata());
@@ -299,13 +326,17 @@ Error SnapAllocCore::Release(SnapHandle *hnd) {
 Error SnapAllocCore::Lock(SnapHandle *hnd, vendor_qti_hardware_display_common_BufferUsage usage,
                           vendor_qti_hardware_display_common_Rect access_region,
                           uint64_t *base_addr) {
-  std::lock_guard<std::mutex> lock(buffer_lock_);
-  // If buffer is not meant for CPU return err
+  // If buffer is not meant for CPU return err (fast reject before locking).
   if (!CpuCanAccess(usage)) {
     DLOGE("Lock failed - CPU can't access");
     return Error::BAD_VALUE;
   }
+  if (hnd == nullptr) {
+    DLOGE("Lock failed - no valid SnapHandleInternal");
+    return Error::BAD_BUFFER;
+  }
 
+  std::lock_guard<std::mutex> lock(ShardMutex(hnd));
   auto buf = GetBufferFromHandleLocked(hnd);
 
   if (buf == nullptr) {
@@ -318,9 +349,9 @@ Error SnapAllocCore::Lock(SnapHandle *hnd, vendor_qti_hardware_display_common_Bu
            buf->format(), buf->usage(), buf->unaligned_width(), buf->unaligned_height(),
            access_region.right, access_region.bottom);
 
-  if (access_region.top < 0 || access_region.left < 0 || access_region.right < 0 ||
-      access_region.bottom < 0 || access_region.right > buf->aligned_width_in_pixels() ||
-      access_region.bottom > buf->aligned_height()) {
+  if (!yasvara_snap_core_validate_access_region(
+          access_region.left, access_region.top, access_region.right, access_region.bottom,
+          buf->aligned_width_in_pixels(), buf->aligned_height())) {
     return Error::BAD_VALUE;
   }
 
@@ -341,6 +372,7 @@ Error SnapAllocCore::Lock(SnapHandle *hnd, vendor_qti_hardware_display_common_Bu
     }
   }
 
+  bool mark_flush = false;
   if (err == Error::NONE) {
     *base_addr = buf->base();
     DLOGD_IF(enable_logs, "SnapAllocCore::lock buf->base %lu", buf->base());
@@ -348,17 +380,54 @@ Error SnapAllocCore::Lock(SnapHandle *hnd, vendor_qti_hardware_display_common_Bu
     // Mark the buffer to be flushed after CPU write.
     if (CpuCanWrite(usage)) {
       buf->flush() = true;
+      mark_flush = true;
     }
   }
   buf->lock_count()++;
+  yasvara_snap_core_lock_commit(reinterpret_cast<uint64_t>(hnd), mark_flush ? 1 : 0, nullptr);
 
   return err;
 }
 
 Error SnapAllocCore::Unlock(SnapHandle *hnd) {
-  std::lock_guard<std::mutex> lock(buffer_lock_);
+  if (hnd == nullptr) {
+    DLOGW("%s: A bad or an already unlocked buffer.", __FUNCTION__);
+    return Error::BAD_BUFFER;
+  }
+  std::lock_guard<std::mutex> lock(ShardMutex(hnd));
   auto status = Error::NONE;
+  const uint64_t key = reinterpret_cast<uint64_t>(hnd);
 
+  YasvaraSnapCoreEntry entry{};
+  int32_t cache_op = YASVARA_SNAP_CORE_CACHE_OP_NONE;
+  int32_t st = yasvara_snap_core_unlock_check(key, &entry, &cache_op);
+  if (st == YASVARA_SNAP_CORE_BAD_STATE) {
+    DLOGW("%s: A bad or an already unlocked buffer.", __FUNCTION__);
+    return Error::BAD_BUFFER;
+  }
+  if (st == YASVARA_SNAP_CORE_OK) {
+    auto *buf = reinterpret_cast<SnapHandleInternal *>(entry.internal_handle);
+    if (cache_op == YASVARA_SNAP_CORE_CACHE_OP_CLEAN) {
+      if (mem_alloc_intf_->CleanBuffer(reinterpret_cast<void *>(buf->base()), buf->size(),
+                                       CACHE_CLEAN, buf->fd()) != 0) {
+        status = Error::BAD_BUFFER;
+      }
+      buf->flush() = false;
+    } else if (cache_op == YASVARA_SNAP_CORE_CACHE_OP_READ_DONE) {
+      if (mem_alloc_intf_->CleanBuffer(reinterpret_cast<void *>(buf->base()), buf->size(),
+                                       CACHE_READ_DONE, buf->fd()) != 0) {
+        status = Error::BAD_BUFFER;
+      }
+    }
+    if (status == Error::NONE) {
+      buf->lock_count() = buf->lock_count() - 1;
+    }
+    yasvara_snap_core_unlock_commit(key, cache_op == YASVARA_SNAP_CORE_CACHE_OP_CLEAN ? 1 : 0,
+                                    status == Error::NONE ? 1 : 0);
+    return status;
+  }
+
+  // Overflow fallback path.
   auto buf = GetBufferFromHandleLocked(hnd);
   if (buf == nullptr || buf->lock_count() <= 0) {
     DLOGW("%s: A bad or an already unlocked buffer.", __FUNCTION__);
@@ -401,14 +470,14 @@ Error SnapAllocCore::MapBuffer(SnapHandleInternal *hnd) {
 }
 
 Error SnapAllocCore::ValidateBufferSize(SnapHandle *hnd, BufferDescriptor desc) {
-  std::lock_guard<std::mutex> lock(buffer_lock_);
+  if (hnd == nullptr) {
+    return Error::BAD_BUFFER;
+  }
+  std::lock_guard<std::mutex> lock(ShardMutex(hnd));
   auto buf = GetBufferFromHandleLocked(hnd);
   if (buf == nullptr) {
     return Error::BAD_BUFFER;
   }
-
-  // TODO: query formats.json and store this
-  uint64_t max_bpp = 8;
 
   // Pass descriptor into constraint manager, verify size is same as handle size
   AllocData ad;
@@ -417,32 +486,49 @@ Error SnapAllocCore::ValidateBufferSize(SnapHandle *hnd, BufferDescriptor desc) 
 
   int out_priv_flags = 0;
   int ret = constraint_mgr_->GetAllocationData(desc, &ad, &layout, &out_desc, &out_priv_flags);
+  (void)ret;
   int aligned_width_in_pixels = 0;
   constraint_mgr_->ConvertAlignedWidthFromBytesToPixels(
       out_desc.format, layout.aligned_width_in_bytes, &aligned_width_in_pixels);
 
-  if (OVERFLOW_MUL(aligned_width_in_pixels, layout.aligned_height)) {
-    DLOGE("%s: Allocatiom size overflow", __FUNCTION__);
+  auto fd_size = static_cast<int64_t>(lseek(buf->fd(), 0, SEEK_END));
+  int32_t vrc = yasvara_snap_core_validate_buffer_size(
+      aligned_width_in_pixels, layout.aligned_height, fd_size, static_cast<uint64_t>(ad.size));
+  if (vrc == YASVARA_SNAP_CORE_BAD_STATE) {
+    DLOGE("%s: Allocation size overflow", __FUNCTION__);
     return Error::BAD_BUFFER;
   }
-
-  auto fd_size = static_cast<int>(lseek(buf->fd(), 0, SEEK_END));
-  if (fd_size != ad.size) {
-    DLOGE("%s: FD size %d does not match expected allocation size %d, buf->size %d", __FUNCTION__,
-          fd_size, ad.size, buf->size());
+  if (vrc != YASVARA_SNAP_CORE_OK) {
+    DLOGE("%s: FD size %lld does not match expected allocation size %u, buf->size %u", __FUNCTION__,
+          static_cast<long long>(fd_size), ad.size, buf->size());
     return Error::BAD_VALUE;
   }
   return Error::NONE;
 }
 
 Error SnapAllocCore::FlushLockedBuffer(SnapHandle *hnd) {
-  std::lock_guard<std::mutex> lock(buffer_lock_);
-  auto status = Error::NONE;
-
-  auto buf = GetBufferFromHandleLocked(hnd);
-  if (buf == nullptr || buf->lock_count() <= 0) {
+  if (hnd == nullptr) {
     DLOGW("%s: A bad or an unlocked buffer.", __FUNCTION__);
     return Error::BAD_BUFFER;
+  }
+  std::lock_guard<std::mutex> lock(ShardMutex(hnd));
+  auto status = Error::NONE;
+
+  SnapHandleInternal *buf = nullptr;
+  YasvaraSnapCoreEntry entry{};
+  int32_t st = yasvara_snap_core_check_locked(reinterpret_cast<uint64_t>(hnd), &entry);
+  if (st == YASVARA_SNAP_CORE_BAD_STATE) {
+    DLOGW("%s: A bad or an unlocked buffer.", __FUNCTION__);
+    return Error::BAD_BUFFER;
+  }
+  if (st == YASVARA_SNAP_CORE_OK) {
+    buf = reinterpret_cast<SnapHandleInternal *>(entry.internal_handle);
+  } else {
+    buf = GetBufferFromHandleLocked(hnd);
+    if (buf == nullptr || buf->lock_count() <= 0) {
+      DLOGW("%s: A bad or an unlocked buffer.", __FUNCTION__);
+      return Error::BAD_BUFFER;
+    }
   }
   if (mem_alloc_intf_->CleanBuffer(reinterpret_cast<void *>(buf->base()), buf->size(), CACHE_CLEAN,
                                    buf->fd()) != 0) {
@@ -453,13 +539,28 @@ Error SnapAllocCore::FlushLockedBuffer(SnapHandle *hnd) {
 }
 
 Error SnapAllocCore::RereadLockedBuffer(SnapHandle *hnd) {
-  std::lock_guard<std::mutex> lock(buffer_lock_);
-  auto status = Error::NONE;
-
-  auto buf = GetBufferFromHandleLocked(hnd);
-  if (buf == nullptr || buf->lock_count() <= 0) {
+  if (hnd == nullptr) {
     DLOGW("%s: A bad or an unlocked buffer.", __FUNCTION__);
     return Error::BAD_BUFFER;
+  }
+  std::lock_guard<std::mutex> lock(ShardMutex(hnd));
+  auto status = Error::NONE;
+
+  SnapHandleInternal *buf = nullptr;
+  YasvaraSnapCoreEntry entry{};
+  int32_t st = yasvara_snap_core_check_locked(reinterpret_cast<uint64_t>(hnd), &entry);
+  if (st == YASVARA_SNAP_CORE_BAD_STATE) {
+    DLOGW("%s: A bad or an unlocked buffer.", __FUNCTION__);
+    return Error::BAD_BUFFER;
+  }
+  if (st == YASVARA_SNAP_CORE_OK) {
+    buf = reinterpret_cast<SnapHandleInternal *>(entry.internal_handle);
+  } else {
+    buf = GetBufferFromHandleLocked(hnd);
+    if (buf == nullptr || buf->lock_count() <= 0) {
+      DLOGW("%s: A bad or an unlocked buffer.", __FUNCTION__);
+      return Error::BAD_BUFFER;
+    }
   }
   if (mem_alloc_intf_->CleanBuffer(reinterpret_cast<void *>(buf->base()), buf->size(),
                                    CACHE_INVALIDATE, buf->fd()) != 0) {
@@ -544,8 +645,15 @@ void SnapAllocCore::RegisterHandleLocked(SnapHandle *public_hnd, SnapHandleInter
       snap_hnd->custom_content_md_region_base() = 0;
     }
   }
-  std::lock_guard<std::mutex> lock(handles_map_lock_);
-  handles_map_.emplace(std::make_pair(public_hnd, snap_hnd));
+  int32_t rc = yasvara_snap_core_register(reinterpret_cast<uint64_t>(public_hnd),
+                                          reinterpret_cast<uint64_t>(snap_hnd),
+                                          snap_hnd->GetRefCount());
+  if (rc == YASVARA_SNAP_CORE_OVERFLOW) {
+    std::lock_guard<std::mutex> lock(handles_map_lock_);
+    if (handles_map_.emplace(std::make_pair(public_hnd, snap_hnd)).second) {
+      overflow_count_.fetch_add(1, std::memory_order_release);
+    }
+  }
 }
 
 Error SnapAllocCore::IsSupported(BufferDescriptor desc, bool *is_supported) {
@@ -557,11 +665,11 @@ Error SnapAllocCore::IsSupported(BufferDescriptor desc, bool *is_supported) {
 
 Error SnapAllocCore::GetMetadata(SnapHandle *hnd,
                                  vendor_qti_hardware_display_common_MetadataType type, void *out) {
-  std::lock_guard<std::mutex> buffer_lock(buffer_lock_);
   if (!hnd) {
     DLOGE("%s: Invalid handle", __FUNCTION__);
     return Error::BAD_BUFFER;
   }
+  std::lock_guard<std::mutex> lock(ShardMutex(hnd));
   auto buf = GetBufferFromHandleLocked(hnd);
   if (buf == nullptr) {
     DLOGW("%s: Unable to get locked buffer", __FUNCTION__);
@@ -577,11 +685,11 @@ Error SnapAllocCore::GetMetadata(SnapHandle *hnd,
 
 Error SnapAllocCore::SetMetadata(SnapHandle *hnd,
                                  vendor_qti_hardware_display_common_MetadataType type, void *in) {
-  std::lock_guard<std::mutex> buffer_lock(buffer_lock_);
   if (!hnd) {
     DLOGE("%s: Invalid handle", __FUNCTION__);
     return Error::BAD_BUFFER;
   }
+  std::lock_guard<std::mutex> lock(ShardMutex(hnd));
   auto buf = GetBufferFromHandleLocked(hnd);
   if (buf == nullptr) {
     DLOGW("%s: Unable to get locked buffer", __FUNCTION__);
@@ -614,11 +722,11 @@ Error SnapAllocCore::DumpBuffers() {
 
 Error SnapAllocCore::GetMetadataState(SnapHandle *hnd,
                                  vendor_qti_hardware_display_common_MetadataType type, bool *out) {
-  std::lock_guard<std::mutex> buffer_lock(buffer_lock_);
   if (!hnd) {
     DLOGE("%s: Invalid handle", __FUNCTION__);
     return Error::BAD_BUFFER;
   }
+  std::lock_guard<std::mutex> lock(ShardMutex(hnd));
   auto buf = GetBufferFromHandleLocked(hnd);
   if (buf == nullptr) {
     DLOGW("%s: Unable to get locked buffer", __FUNCTION__);

@@ -6,6 +6,7 @@
 
 #include "Debug.h"
 #include "SnapTypes.h"
+#include "yasvara_snap_handle_rs.h"
 #include <display/drm/sde_drm.h>
 
 #ifdef __ANDROID__
@@ -93,8 +94,8 @@ struct SnapFormatDescriptor {
 class SnapFormatDescriptorHash {
  public:
   size_t operator()(const SnapFormatDescriptor &snap_fmt_desc) const {
-    return (std::hash<int>{}(static_cast<uint64_t>(snap_fmt_desc.format)) ^
-            std::hash<int>{}(static_cast<uint64_t>(snap_fmt_desc.modifier)));
+    return yas_snap_hash_format_descriptor(static_cast<uint32_t>(snap_fmt_desc.format),
+                                           static_cast<uint32_t>(snap_fmt_desc.modifier));
   }
 };
 

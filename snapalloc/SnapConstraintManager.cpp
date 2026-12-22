@@ -10,8 +10,140 @@
 #include "SnapTypes.h"
 #include "SnapUtils.h"
 #include "UBWCPolicy.h"
+#include "yasvara_snap_constraints_rs.h"
 
 namespace snapalloc {
+
+namespace {
+
+std::mutex g_layout_cache_mutex;
+YasSnapLayoutCache g_layout_cache;
+bool g_layout_cache_inited = false;
+
+bool CanUseLayoutCache(const BufferDescriptor &desc) {
+  if (desc.additionalOptions.empty()) {
+    return true;
+  }
+  if (desc.additionalOptions.size() == 1 &&
+      std::strcmp(desc.additionalOptions[0].key, "pixel_format_modifier") == 0) {
+    return true;
+  }
+  return false;
+}
+
+void ApplyCachedLayout(const YasSnapLayoutValue &cached, AllocData *out_ad,
+                       vendor_qti_hardware_display_common_BufferLayout *out_layout,
+                       BufferDescriptor *out_desc, int *out_priv_flags) {
+  out_layout->plane_count = cached.plane_count;
+  out_layout->size_in_bytes = cached.size_in_bytes;
+  out_layout->bpp = cached.bpp;
+  out_layout->aligned_width_in_bytes = cached.aligned_width_in_bytes;
+  out_layout->aligned_height = cached.aligned_height;
+
+  int pcount = cached.plane_count;
+  if (pcount > QTI_MAX_NUM_PLANES) {
+    pcount = QTI_MAX_NUM_PLANES;
+  }
+  for (int i = 0; i < pcount; i++) {
+    const YasSnapCachedPlane &src = cached.planes[i];
+    vendor_qti_hardware_display_common_PlaneLayout &dst = out_layout->planes[i];
+    dst.offset_in_bytes = src.offset_in_bytes;
+    dst.sample_increment_bits = src.sample_increment_bits;
+    dst.component_count = src.component_count;
+    int ccount = src.component_count;
+    if (ccount > QTI_MAX_NUM_COMPONENTS) {
+      ccount = QTI_MAX_NUM_COMPONENTS;
+    }
+    for (int j = 0; j < ccount; j++) {
+      dst.components[j].type =
+          static_cast<vendor_qti_hardware_display_common_PlaneLayoutComponentType>(
+              src.components[j].type);
+      dst.components[j].offset_in_bits = src.components[j].offset_in_bits;
+      dst.components[j].size_in_bits = src.components[j].size_in_bits;
+    }
+    dst.horizontal_stride_in_bytes = src.horizontal_stride_in_bytes;
+    dst.scanlines = src.scanlines;
+    dst.size_in_bytes = src.size_in_bytes;
+    dst.horizontal_subsampling = src.horizontal_subsampling;
+    dst.vertical_subsampling = src.vertical_subsampling;
+  }
+
+  out_ad->size = cached.alloc_size;
+  out_ad->uncached = (cached.uncached != 0);
+
+  out_desc->format =
+      static_cast<vendor_qti_hardware_display_common_PixelFormat>(cached.resolved_format);
+  out_desc->usage =
+      static_cast<vendor_qti_hardware_display_common_BufferUsage>(cached.resolved_usage);
+  if (cached.has_modifier_update != 0) {
+    if (out_desc->additionalOptions.empty()) {
+      vendor_qti_hardware_display_common_KeyValuePair desc_modifier = {
+          .key = "pixel_format_modifier", .value = cached.resolved_modifier};
+      out_desc->additionalOptions.emplace_back(desc_modifier);
+    } else {
+      for (size_t i = 0; i < out_desc->additionalOptions.size(); i++) {
+        if (std::strcmp(out_desc->additionalOptions[i].key, "pixel_format_modifier") == 0) {
+          out_desc->additionalOptions[i].value = cached.resolved_modifier;
+        }
+      }
+    }
+  }
+
+  *out_priv_flags |= cached.priv_flags_mask;
+}
+
+void StoreCachedLayout(const YasSnapLayoutKey &key, const AllocData &ad,
+                       const vendor_qti_hardware_display_common_BufferLayout &layout,
+                       const BufferDescriptor &resolved_desc, int priv_flags_mask,
+                       bool has_modifier_update, uint64_t resolved_modifier) {
+  YasSnapLayoutValue val = {};
+  val.plane_count = layout.plane_count;
+  val.size_in_bytes = layout.size_in_bytes;
+  val.bpp = layout.bpp;
+  val.aligned_width_in_bytes = layout.aligned_width_in_bytes;
+  val.aligned_height = layout.aligned_height;
+
+  int pcount = layout.plane_count;
+  if (pcount > QTI_MAX_NUM_PLANES) {
+    pcount = QTI_MAX_NUM_PLANES;
+  }
+  for (int i = 0; i < pcount; i++) {
+    const vendor_qti_hardware_display_common_PlaneLayout &src = layout.planes[i];
+    YasSnapCachedPlane &dst = val.planes[i];
+    dst.offset_in_bytes = src.offset_in_bytes;
+    dst.sample_increment_bits = src.sample_increment_bits;
+    dst.component_count = src.component_count;
+    int ccount = src.component_count;
+    if (ccount > QTI_MAX_NUM_COMPONENTS) {
+      ccount = QTI_MAX_NUM_COMPONENTS;
+    }
+    for (int j = 0; j < ccount; j++) {
+      dst.components[j].type = static_cast<uint32_t>(src.components[j].type);
+      dst.components[j].offset_in_bits = src.components[j].offset_in_bits;
+      dst.components[j].size_in_bits = src.components[j].size_in_bits;
+    }
+    dst.horizontal_stride_in_bytes = src.horizontal_stride_in_bytes;
+    dst.scanlines = src.scanlines;
+    dst.size_in_bytes = src.size_in_bytes;
+    dst.horizontal_subsampling = src.horizontal_subsampling;
+    dst.vertical_subsampling = src.vertical_subsampling;
+  }
+
+  val.alloc_size = ad.size;
+  val.resolved_format = static_cast<uint32_t>(resolved_desc.format);
+  val.resolved_usage = static_cast<uint64_t>(resolved_desc.usage);
+  val.resolved_modifier = resolved_modifier;
+  val.priv_flags_mask = priv_flags_mask;
+  val.uncached = ad.uncached ? 1u : 0u;
+  val.has_modifier_update = has_modifier_update ? 1u : 0u;
+
+  std::lock_guard<std::mutex> lock(g_layout_cache_mutex);
+  if (g_layout_cache_inited) {
+    yas_snap_layout_cache_put(&g_layout_cache, &key, &val);
+  }
+}
+
+}  // namespace
 
 SnapConstraintManager *SnapConstraintManager::instance_{nullptr};
 std::mutex SnapConstraintManager::constraint_mgr_mutex_;
@@ -53,6 +185,12 @@ void SnapConstraintManager::Init() {
   providers_.push_back(video_provider);
 
   debug_ = Debug::GetInstance();
+
+  {
+    std::lock_guard<std::mutex> lock(g_layout_cache_mutex);
+    yas_snap_layout_cache_init(&g_layout_cache);
+    g_layout_cache_inited = true;
+  }
 }
 
 bool SnapConstraintManager::CanAllocateZSLForSecureCamera() {
@@ -182,6 +320,32 @@ Error SnapConstraintManager::GetAllocationData(
     int *out_priv_flags) {
   *out_desc = in_desc;
 
+  bool ubwc_disabled_prop = debug_->IsUBWCDisabled();
+  bool cacheable = CanUseLayoutCache(in_desc);
+  YasSnapLayoutKey cache_key = {};
+  if (cacheable) {
+    cache_key.usage = static_cast<uint64_t>(in_desc.usage);
+    cache_key.modifier = GetPixelFormatModifier(in_desc);
+    cache_key.format = static_cast<uint32_t>(in_desc.format);
+    cache_key.width = in_desc.width;
+    cache_key.height = in_desc.height;
+    cache_key.layer_count = in_desc.layerCount;
+    cache_key.ubwc_disabled = ubwc_disabled_prop ? 1u : 0u;
+
+    YasSnapLayoutValue cached = {};
+    bool hit = false;
+    {
+      std::lock_guard<std::mutex> lock(g_layout_cache_mutex);
+      if (g_layout_cache_inited) {
+        hit = yas_snap_layout_cache_get(&g_layout_cache, &cache_key, &cached);
+      }
+    }
+    if (hit) {
+      ApplyCachedLayout(cached, out_ad, out_layout, out_desc, out_priv_flags);
+      return Error::NONE;
+    }
+  }
+
   // Check for width/height constraints for specific formats
   if (std::find(formats_with_w_h_constraints.begin(), formats_with_w_h_constraints.end(),
                 out_desc->format) != formats_with_w_h_constraints.end()) {
@@ -202,19 +366,23 @@ Error SnapConstraintManager::GetAllocationData(
         return Error::BAD_VALUE;
   }
 
+  bool has_modifier_update = false;
+  uint64_t resolved_modifier = 0;
   if (in_desc.format == vendor_qti_hardware_display_common_PixelFormat::IMPLEMENTATION_DEFINED ||
       in_desc.format == vendor_qti_hardware_display_common_PixelFormat::YCBCR_420_888) {
     vendor_qti_hardware_display_common_PixelFormatModifier modifier = PIXEL_FORMAT_MODIFIER_NONE;
     GetImplDefinedFormat(in_desc.format, in_desc.usage, &(out_desc->format), &modifier);
+    has_modifier_update = true;
+    resolved_modifier = static_cast<uint64_t>(modifier);
     // Modifiers should not be set for impl defined format
     if (out_desc->additionalOptions.empty()) {
       vendor_qti_hardware_display_common_KeyValuePair desc_modifier = {
-          .key = "pixel_format_modifier", .value = static_cast<uint64_t>(modifier)};
+          .key = "pixel_format_modifier", .value = resolved_modifier};
       out_desc->additionalOptions.emplace_back(desc_modifier);
     } else {
-      for (int i = 0; i < out_desc->additionalOptions.size(); i++) {
+      for (size_t i = 0; i < out_desc->additionalOptions.size(); i++) {
         if (std::strcmp(out_desc->additionalOptions[i].key, "pixel_format_modifier") == 0) {
-          out_desc->additionalOptions[i].value = static_cast<uint64_t>(modifier);
+          out_desc->additionalOptions[i].value = resolved_modifier;
         }
       }
     }
@@ -228,9 +396,10 @@ Error SnapConstraintManager::GetAllocationData(
   std::map<SnapConstraintProvider *, CapabilitySet> cap_map = GetCapabilities(*out_desc);
   auto err = Error::NONE;
 
-  bool ubwc_disabled_prop = debug_->IsUBWCDisabled();
   bool ubwc_enabled = !ubwc_disabled_prop && ubwc_policy_->IsUBWCAlloc(*out_desc);
-  SetSnapPrivateFlags(out_desc->format, out_desc->usage, ubwc_enabled, out_priv_flags);
+  int priv_flags_mask = 0;
+  SetSnapPrivateFlags(out_desc->format, out_desc->usage, ubwc_enabled, &priv_flags_mask);
+  *out_priv_flags |= priv_flags_mask;
   out_ad->uncached = UseUncached(out_desc->format, out_desc->usage, ubwc_enabled);
 
   if (ubwc_enabled) {
@@ -270,6 +439,11 @@ Error SnapConstraintManager::GetAllocationData(
   auto align = GetDataAlignment(out_desc->format, out_desc->usage, pixel_format_modifier);
   OVERFLOW_ERR_RETURN(ALIGN(out_ad->size, align), out_desc->layerCount, OverflowType::MUL);
   out_ad->size = ALIGN(out_ad->size, align) * out_desc->layerCount;
+
+  if (err == Error::NONE && cacheable) {
+    StoreCachedLayout(cache_key, *out_ad, *out_layout, *out_desc, priv_flags_mask,
+                      has_modifier_update, resolved_modifier);
+  }
 
   return err;
 }
@@ -335,98 +509,50 @@ Error SnapConstraintManager::ConstraintsToBufferLayout(
 
   layout->plane_count = format_data.planes.size();
 
-  layout->aligned_width_in_bytes = constraints->planes[0].stride.horizontal_stride;
-  DLOGD_IF(enable_logs,
-           "layout->aligned_width_in_bytes %d constraints->planes[0].stride.horizontal_stride %d "
-           "format_data.planes[0].sample_increment_bits %d in bytes %d",
-           layout->aligned_width_in_bytes, constraints->planes[0].stride.horizontal_stride,
-           format_data.planes[0].sample_increment_bits,
-           format_data.planes[0].sample_increment_bits / 8);
-  layout->aligned_height = constraints->planes[0].scanline.scanline;
-  layout->size_in_bytes = 0;
-
-  DLOGD_IF(enable_logs,
-           "%s: format %d, plane_count %d, aligned_width_in_bytes %d, aligned_height %d plane size "
-           "from format data %d",
-           __FUNCTION__, desc.format, layout->plane_count, layout->aligned_width_in_bytes,
-           layout->aligned_height, format_data.planes.size());
-  int offset_sum = 0;
-  for (int i = 0; i < format_data.planes.size(); i++) {
-    // Populate fixed data
-
-    DLOGD_IF(enable_logs, "%s: component count %d", __FUNCTION__,
-             format_data.planes[i].components.size());
+  YasSnapLayoutPlaneIn planes_in[YAS_SNAP_MAX_PLANES] = {};
+  for (size_t i = 0; i < format_data.planes.size(); i++) {
     layout->planes[i].component_count = format_data.planes[i].components.size();
     for (int j = 0; j < layout->planes[i].component_count; j++) {
-      DLOGD_IF(enable_logs, "%s: component type %d size in bits %d offset in bits %d", __FUNCTION__,
-               format_data.planes[i].components[j].type,
-               format_data.planes[i].components[j].size_in_bits,
-               format_data.planes[i].components[j].offset_in_bits);
       layout->planes[i].components[j].type = format_data.planes[i].components[j].type;
       layout->planes[i].components[j].size_in_bits =
           format_data.planes[i].components[j].size_in_bits;
       layout->planes[i].components[j].offset_in_bits =
           format_data.planes[i].components[j].offset_in_bits;
     }
-
-    DLOGD_IF(enable_logs,
-             "%s: sample_increment_bits %d horizontal_subsampling %d vertical_subsampling %d",
-             __FUNCTION__, format_data.planes[i].sample_increment_bits,
-             format_data.planes[i].horizontal_subsampling,
-             format_data.planes[i].vertical_subsampling);
     layout->planes[i].sample_increment_bits = format_data.planes[i].sample_increment_bits;
     layout->planes[i].horizontal_subsampling = format_data.planes[i].horizontal_subsampling;
     layout->planes[i].vertical_subsampling = format_data.planes[i].vertical_subsampling;
 
-    // Populate constraint-based data
-    DLOGD_IF(enable_logs,
-             "%s: format %d, i %d constraints->planes[i].stride.horizontal_stride %d "
-             "constraints->planes[i].scanline.scanline %d constraints->planes[i].size_align %d",
-             __FUNCTION__, desc.format, i, constraints->planes[i].stride.horizontal_stride,
-             constraints->planes[i].scanline.scanline, constraints->planes[i].size_align);
+    planes_in[i].horizontal_stride = constraints->planes[i].stride.horizontal_stride;
+    planes_in[i].scanline = constraints->planes[i].scanline.scanline;
+    planes_in[i].size_align = constraints->planes[i].size_align;
+    planes_in[i].horizontal_subsampling = format_data.planes[i].horizontal_subsampling;
+    planes_in[i].vertical_subsampling = format_data.planes[i].vertical_subsampling;
+    planes_in[i].first_comp_offset_bits =
+        (layout->planes[i].component_count > 0) ? layout->planes[i].components[0].offset_in_bits : 0;
+  }
 
-    layout->planes[i].horizontal_stride_in_bytes = constraints->planes[i].stride.horizontal_stride;
-    layout->planes[i].scanlines = constraints->planes[i].scanline.scanline;
+  YasSnapLayoutCalcOut calc_out = {};
+  int32_t rc = yas_snap_compute_buffer_layout(
+      static_cast<uint32_t>(desc.format), static_cast<uint32_t>(format_data.planes.size()),
+      constraints->size_align_bytes, planes_in, &calc_out);
+  if (rc != YAS_SNAP_OK) {
+    DLOGE("%s: yas_snap_compute_buffer_layout failed (%d)", __FUNCTION__, rc);
+    return Error::BAD_VALUE;
+  }
 
-    DLOGD_IF(enable_logs,
-             "%s: format %d, i %d layout->planes[i].horizontal_stride_in_bytes %d  "
-             "layout->planes[i].scanline %d",
-             __FUNCTION__, desc.format, i, layout->planes[i].horizontal_stride_in_bytes,
-             layout->planes[i].scanlines);
-
-    OVERFLOW_ERR_RETURN(layout->planes[i].horizontal_stride_in_bytes, layout->planes[i].scanlines,
-                        OverflowType::MUL);
-    layout->planes[i].size_in_bytes =
-        ALIGN(layout->planes[i].horizontal_stride_in_bytes * layout->planes[i].scanlines,
-              constraints->planes[i].size_align);
-    layout->planes[i].offset_in_bytes = offset_sum;
-
-    if (desc.format == YCBCR_422_I) {
-      // For interleaved formats, the stride for all components is the same
-      // but the sizes must factor in subsampling
-      layout->planes[i].size_in_bytes =
-          ALIGN((layout->planes[i].horizontal_stride_in_bytes /
-                 layout->planes[i].horizontal_subsampling) *
-                    (layout->planes[i].scanlines / layout->planes[i].vertical_subsampling),
-                constraints->planes[i].size_align);
-
-      layout->planes[i].offset_in_bytes = layout->planes[i].components[0].offset_in_bits / 8.0;
+  layout->aligned_width_in_bytes = calc_out.aligned_width_in_bytes;
+  layout->aligned_height = calc_out.aligned_height;
+  layout->size_in_bytes = calc_out.total_size_in_bytes;
+  for (size_t i = 0; i < format_data.planes.size(); i++) {
+    layout->planes[i].horizontal_stride_in_bytes = calc_out.planes[i].horizontal_stride_in_bytes;
+    layout->planes[i].scanlines = calc_out.planes[i].scanlines;
+    layout->planes[i].size_in_bytes = calc_out.planes[i].size_in_bytes;
+    layout->planes[i].offset_in_bytes = calc_out.planes[i].offset_in_bytes;
+    if (calc_out.planes[i].clear_comp0_offset != 0 && layout->planes[i].component_count > 0) {
       layout->planes[i].components[0].offset_in_bits = 0;
     }
-    OVERFLOW_ERR_RETURN(offset_sum, layout->planes[i].size_in_bytes, OverflowType::ADD);
-    offset_sum += layout->planes[i].size_in_bytes;
-    DLOGD_IF(enable_logs,
-             "%s: format %d, layout->planes[i].horizontal_stride_in_bytes %d "
-             "layout->planes[i].scanlines %d "
-             " constraints->planes[i].size_align %d layout->planes[i].size_in_bytes %d"
-             " layout->planes[%d].offset_in_bytes %d",
-             __FUNCTION__, desc.format, layout->planes[i].horizontal_stride_in_bytes,
-             layout->planes[i].scanlines, constraints->planes[i].size_align,
-             layout->planes[i].size_in_bytes, i, layout->planes[i].offset_in_bytes);
-    OVERFLOW_ERR_RETURN(layout->size_in_bytes, layout->planes[i].size_in_bytes, OverflowType::ADD);
-    layout->size_in_bytes += layout->planes[i].size_in_bytes;
   }
-  layout->size_in_bytes = ALIGN(layout->size_in_bytes, constraints->size_align_bytes);
 
   return Error::NONE;
 }
@@ -447,26 +573,62 @@ std::map<SnapConstraintProvider *, CapabilitySet> SnapConstraintManager::GetCapa
 
 Error SnapConstraintManager::MergeConstraints(std::vector<BufferConstraints> constraint_sets,
                                               BufferConstraints *merged_constraints) {
+  if (constraint_sets.empty()) {
+    return Error::BAD_VALUE;
+  }
   *merged_constraints = constraint_sets[0];
-  if (constraint_sets.size() > 1) {
-    for (int i = 1; i < constraint_sets.size(); i++) {
-      if (!constraint_sets[i].planes.empty()) {
-        for (int j = 0; j < constraint_sets[i].planes.size(); j++) {
-          merged_constraints->planes[j].stride.horizontal_stride =
-              std::max(merged_constraints->planes[j].stride.horizontal_stride,
-                       constraint_sets[i].planes[j].stride.horizontal_stride);
+  if (constraint_sets.size() <= 1) {
+    return Error::NONE;
+  }
 
-          merged_constraints->planes[j].scanline.scanline =
-              std::max(merged_constraints->planes[j].scanline.scanline,
-                       constraint_sets[i].planes[j].scanline.scanline);
-
-          merged_constraints->planes[j].size_align = std::lcm(
-              merged_constraints->planes[j].size_align, constraint_sets[i].planes[j].size_align);
-        }
+  // Fast NEON + LCM Rust hotpath (zero heap allocation for <= 8 provider sets)
+  if (constraint_sets.size() <= YAS_SNAP_MAX_PLANES &&
+      merged_constraints->planes.size() <= YAS_SNAP_MAX_PLANES) {
+    YasSnapConstraintSet rust_sets[YAS_SNAP_MAX_PLANES] = {};
+    for (size_t i = 0; i < constraint_sets.size(); i++) {
+      size_t pcount = constraint_sets[i].planes.size();
+      if (pcount > YAS_SNAP_MAX_PLANES) {
+        pcount = YAS_SNAP_MAX_PLANES;
       }
-      merged_constraints->size_align_bytes =
-          std::lcm(merged_constraints->size_align_bytes, constraint_sets[i].size_align_bytes);
+      rust_sets[i].plane_count = static_cast<uint32_t>(pcount);
+      rust_sets[i].size_align_bytes = constraint_sets[i].size_align_bytes;
+      for (size_t j = 0; j < pcount; j++) {
+        rust_sets[i].planes[j].horizontal_stride =
+            constraint_sets[i].planes[j].stride.horizontal_stride;
+        rust_sets[i].planes[j].scanline = constraint_sets[i].planes[j].scanline.scanline;
+        rust_sets[i].planes[j].size_align = constraint_sets[i].planes[j].size_align;
+      }
     }
+    YasSnapConstraintSet rust_merged = {};
+    if (yas_snap_merge_constraints(rust_sets, constraint_sets.size(), &rust_merged) ==
+        YAS_SNAP_OK) {
+      for (size_t j = 0; j < merged_constraints->planes.size(); j++) {
+        merged_constraints->planes[j].stride.horizontal_stride =
+            rust_merged.planes[j].horizontal_stride;
+        merged_constraints->planes[j].scanline.scanline = rust_merged.planes[j].scanline;
+        merged_constraints->planes[j].size_align = rust_merged.planes[j].size_align;
+      }
+      merged_constraints->size_align_bytes = rust_merged.size_align_bytes;
+      return Error::NONE;
+    }
+  }
+
+  // Scalar fallback
+  for (size_t i = 1; i < constraint_sets.size(); i++) {
+    if (!constraint_sets[i].planes.empty()) {
+      for (size_t j = 0; j < constraint_sets[i].planes.size(); j++) {
+        merged_constraints->planes[j].stride.horizontal_stride =
+            std::max(merged_constraints->planes[j].stride.horizontal_stride,
+                     constraint_sets[i].planes[j].stride.horizontal_stride);
+        merged_constraints->planes[j].scanline.scanline =
+            std::max(merged_constraints->planes[j].scanline.scanline,
+                     constraint_sets[i].planes[j].scanline.scanline);
+        merged_constraints->planes[j].size_align = std::lcm(
+            merged_constraints->planes[j].size_align, constraint_sets[i].planes[j].size_align);
+      }
+    }
+    merged_constraints->size_align_bytes =
+        std::lcm(merged_constraints->size_align_bytes, constraint_sets[i].size_align_bytes);
   }
   return Error::NONE;
 }
@@ -495,20 +657,54 @@ Error SnapConstraintManager::AlignmentToAlignedConstraints(BufferDescriptor desc
   aligned->size_align_bytes = alignment.size_align_bytes;
   if (!alignment.planes.empty()) {
     DLOGD_IF(enable_logs, "alignment.planes.size() %d", alignment.planes.size());
-    for (int i = 0; i < alignment.planes.size(); i++) {
+    if (alignment.planes.size() <= YAS_SNAP_MAX_PLANES &&
+        alignment.planes.size() <= format_data.planes.size()) {
+      YasSnapAlignRequest req = {};
+      req.format = static_cast<uint32_t>(desc.format);
+      req.width = desc.width;
+      req.height = desc.height;
+      req.bits_per_pixel = format_data.bits_per_pixel;
+      req.plane0_sample_inc_bits = format_data.planes[0].sample_increment_bits;
+      req.plane_count = static_cast<uint32_t>(alignment.planes.size());
+      req.size_align_bytes = alignment.size_align_bytes;
+      req.is_yuv = IsYuv(desc.format) ? 1u : 0u;
+
+      for (size_t i = 0; i < alignment.planes.size(); i++) {
+        req.planes[i].stride_align = alignment.planes[i].stride.horizontal_stride_align;
+        req.planes[i].scanline_align = alignment.planes[i].scanline.scanline_align;
+        req.planes[i].size_align = alignment.planes[i].size_align;
+        req.planes[i].vertical_subsampling = format_data.planes[i].vertical_subsampling;
+        req.planes[i].first_component_type =
+            alignment.planes[i].components.empty()
+                ? 0u
+                : static_cast<uint32_t>(alignment.planes[i].components[0]);
+      }
+
+      YasSnapConstraintSet rust_aligned = {};
+      int32_t rc = yas_snap_align_constraints(&req, &rust_aligned);
+      if (rc != YAS_SNAP_OK) {
+        DLOGE("%s: yas_snap_align_constraints failed (%d)", __FUNCTION__, rc);
+        return Error::BAD_VALUE;
+      }
+
+      aligned->planes.reserve(alignment.planes.size());
+      for (size_t i = 0; i < alignment.planes.size(); i++) {
+        PlaneConstraints plane;
+        plane.components = alignment.planes[i].components;
+        plane.alignment_type = ALIGNED_OUTPUT;
+        plane.stride.horizontal_stride = rust_aligned.planes[i].horizontal_stride;
+        plane.scanline.scanline = rust_aligned.planes[i].scanline;
+        plane.size_align = rust_aligned.planes[i].size_align;
+        aligned->planes.push_back(plane);
+      }
+      return Error::NONE;
+    }
+
+    for (size_t i = 0; i < alignment.planes.size(); i++) {
       PlaneConstraints plane;
       plane.components = alignment.planes[i].components;
       plane.alignment_type = ALIGNED_OUTPUT;
 
-      // TODO: factor in subsampling from format data here for CbCr
-      DLOGD_IF(enable_logs, "alignment.planes[i].stride.horizontal_stride_align %d",
-               alignment.planes[i].stride.horizontal_stride_align);
-      DLOGD_IF(enable_logs, "alignment.planes[i].scanline.scanline_align %d",
-               alignment.planes[i].scanline.scanline_align);
-      DLOGD_IF(enable_logs, "alignment.planes[i].size_align %d", alignment.planes[i].size_align);
-
-      // TODO: If default constraint provider returns an aligned output for
-      // YV12, move this special handling to default constraint provider
       if ((desc.format == vendor_qti_hardware_display_common_PixelFormat::YV12) &&
           (alignment.planes[i].components[0] != PLANE_LAYOUT_COMPONENT_TYPE_Y)) {
         OVERFLOW_ERR_RETURN((desc.width / 2), (format_data.planes[0].sample_increment_bits / 8),
@@ -519,7 +715,6 @@ Error SnapConstraintManager::AlignmentToAlignedConstraints(BufferDescriptor desc
         plane.scanline.scanline =
             ALIGN(desc.height >> 1, alignment.planes[i].scanline.scanline_align);
       } else {
-        // bpp = 3 case special handling. Multiply by bpp to convert into bytes
         if ((desc.format == vendor_qti_hardware_display_common_PixelFormat::RGB_888) ||
             (desc.format == vendor_qti_hardware_display_common_PixelFormat::BGR_888)) {
           plane.stride.horizontal_stride =
@@ -537,8 +732,6 @@ Error SnapConstraintManager::AlignmentToAlignedConstraints(BufferDescriptor desc
              (alignment.planes[i].components[0] == PLANE_LAYOUT_COMPONENT_TYPE_CR))) {
           int height = desc.height;
           if (format_data.planes[i].vertical_subsampling == 2) {
-            // height + 1 to avoid height being rounded down due to truncation when dividing by
-            // vertical_subsampling
             height = height + 1;
           }
           plane.scanline.scanline = ALIGN((height / format_data.planes[i].vertical_subsampling),

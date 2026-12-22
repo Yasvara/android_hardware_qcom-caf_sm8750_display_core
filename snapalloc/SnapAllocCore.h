@@ -12,9 +12,12 @@
 #include "SnapTestAllocator.h"
 #include "SnapTypes.h"
 
+#include <array>
 #include <atomic>
 #include <map>
 #include <vector>
+
+#include "yasvara_snap_core_rs.h"
 
 namespace snapalloc {
 
@@ -58,6 +61,11 @@ class SnapAllocCore {
   Error AllocateBuffer(AllocData *ad, AllocData *m_data, unsigned custom_content_md_size,
                        BufferDescriptor *desc, BufferDescriptor *out_desc, bool test_alloc);
 
+  inline std::mutex &ShardMutex(SnapHandle *hnd) {
+    uint32_t shard = yasvara_snap_core_shard_for_handle(reinterpret_cast<uint64_t>(hnd));
+    return shard_locks_[shard % YASVARA_SNAP_CORE_NUM_SHARDS];
+  }
+
   static std::mutex snapalloc_core_mutex_;
   static SnapAllocCore *instance_;
   static bool init;
@@ -66,6 +74,8 @@ class SnapAllocCore {
   SnapMemAllocator *mem_alloc_intf_ = nullptr;
   std::mutex buffer_lock_;
   std::atomic<uint64_t> next_id_;
+  std::array<std::mutex, YASVARA_SNAP_CORE_NUM_SHARDS> shard_locks_;
+  std::atomic<uint32_t> overflow_count_{0};
   std::mutex handles_map_lock_;
   std::unordered_map<SnapHandle *, SnapHandleInternal *> handles_map_ = {};
 };

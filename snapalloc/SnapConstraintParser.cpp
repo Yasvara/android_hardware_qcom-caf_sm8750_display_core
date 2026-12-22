@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iostream>
 
+#include "yasvara_snap_constraints_rs.h"
+
 namespace snapalloc {
 
 SnapConstraintParser *SnapConstraintParser::instance_{nullptr};
@@ -128,6 +130,13 @@ static std::unordered_map<std::string, vendor_qti_hardware_display_common_PlaneL
 
 bool SnapConstraintParser::StringToEnumType(
     std::string input, vendor_qti_hardware_display_common_PixelFormat *output) {
+  uint32_t parsed = 0;
+  if (yas_snap_parse_pixel_format(reinterpret_cast<const uint8_t *>(input.data()), input.size(),
+                                  &parsed)) {
+    *output = static_cast<vendor_qti_hardware_display_common_PixelFormat>(parsed);
+    return true;
+  }
+
   if (PixelFormatStringToEnum.find(input) != PixelFormatStringToEnum.end()) {
     *output = PixelFormatStringToEnum.at(input);
     return true;
@@ -139,6 +148,13 @@ bool SnapConstraintParser::StringToEnumType(
 
 bool SnapConstraintParser::StringToEnumType(
     std::string input, vendor_qti_hardware_display_common_PlaneLayoutComponentType *output) {
+  uint32_t parsed = 0;
+  if (yas_snap_parse_component_type(reinterpret_cast<const uint8_t *>(input.data()), input.size(),
+                                    &parsed)) {
+    *output = static_cast<vendor_qti_hardware_display_common_PlaneLayoutComponentType>(parsed);
+    return true;
+  }
+
   if (PlaneLayoutComponentTypeStringToEnum.find(input) !=
       PlaneLayoutComponentTypeStringToEnum.end()) {
     *output = PlaneLayoutComponentTypeStringToEnum.at(input);

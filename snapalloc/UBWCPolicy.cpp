@@ -9,6 +9,7 @@
 #include "SnapConstraintDefs.h"
 #include "SnapTypes.h"
 #include "SnapUtils.h"
+#include "yasvara_snap_ubwc_rs.h"
 
 namespace snapalloc {
 UBWCPolicy *UBWCPolicy::instance_{nullptr};
@@ -46,57 +47,24 @@ void UBWCPolicy::Init(
 }
 
 bool UBWCPolicy::IsUBWCAlloc(BufferDescriptor desc) {
-  if (debug_->IsUBWCDisabled()) {
-    return false;
-  }
-
-  // Explicit UBWC formats passed by the clients.Ignore the usage bits and allow UBWC.
-  if (GetPixelFormatModifier(desc) ==
-      static_cast<uint64_t>(vendor_qti_hardware_display_common_PixelFormatModifier::
-                                PIXEL_FORMAT_MODIFIER_EXPLICIT_UBWC)) {
-    DLOGD_IF(enable_logs, "%s - Explicit ubwc format %d passed by the clients", __FUNCTION__,
-             desc.format);
+  const uint32_t modifier = static_cast<uint32_t>(GetPixelFormatModifier(desc));
+  const uint32_t decision = yas_ubwc_check_alloc(
+      static_cast<uint32_t>(desc.format), static_cast<uint64_t>(desc.usage),
+      modifier, debug_->IsUBWCDisabled());
+  if (decision == YAS_UBWC_ALLOC_ALLOW) {
+    if (modifier ==
+        static_cast<uint32_t>(vendor_qti_hardware_display_common_PixelFormatModifier::
+                                  PIXEL_FORMAT_MODIFIER_EXPLICIT_UBWC)) {
+      DLOGD_IF(enable_logs, "%s - Explicit ubwc format %d passed by the clients", __FUNCTION__,
+               desc.format);
+    }
     return true;
   }
-
-  // TODO: remove explicit R8 handling
-  if (desc.format == vendor_qti_hardware_display_common_PixelFormat::R_8) {
-    return false;
-  }
-
-  // Explicit UBWC formats will have UBWC flags set - check for these first
-  bool enable = false;
-  if (desc.usage & vendor_qti_hardware_display_common_BufferUsage::QTI_ALLOC_UBWC ||
-      desc.usage & vendor_qti_hardware_display_common_BufferUsage::QTI_PRIVATE_ALLOC_UBWC_PI) {
-    enable = true;
-  }
-
-  if (IsTileRendered(desc.format)) {
-    enable = true;
-  }
-
-  if (IsUbwcSupported(desc.format) &&
-      (desc.usage & vendor_qti_hardware_display_common_BufferUsage::COMPOSER_CLIENT_TARGET)) {
-    enable = true;
-  }
-
-  if (enable && (desc.usage & vendor_qti_hardware_display_common_BufferUsage::GPU_TEXTURE ||
-                 desc.usage & vendor_qti_hardware_display_common_BufferUsage::GPU_RENDER_TARGET)) {
+  if (decision == YAS_UBWC_ALLOC_NEED_GPU_CHECK) {
     vendor_qti_hardware_display_common_PixelFormatModifier pixel_format_modifier =
-        static_cast<vendor_qti_hardware_display_common_PixelFormatModifier>(
-            GetPixelFormatModifier(desc));
-    enable = graphics_provider_->IsUBWCSupportedByGPU(desc.format, pixel_format_modifier);
+        static_cast<vendor_qti_hardware_display_common_PixelFormatModifier>(modifier);
+    return graphics_provider_->IsUBWCSupportedByGPU(desc.format, pixel_format_modifier);
   }
-
-  if (IsAstc(desc.format)) {
-    enable = false;
-  }
-
-  // TODO: remove for UBWC-P
-  if (enable && !CpuCanAccess(desc.usage)) {
-    return true;
-  }
-
   return false;
 }
 
@@ -104,58 +72,29 @@ vendor_qti_hardware_display_common_Compression UBWCPolicy::GetUBWCScheme(
     vendor_qti_hardware_display_common_PixelFormat format,
     vendor_qti_hardware_display_common_BufferUsage usage) {
 #ifdef DRM_FORMAT_MOD_QCOM_LOSSY_8_5
-  if (format == vendor_qti_hardware_display_common_PixelFormat::RGBA_8888) {
-    if (usage & vendor_qti_hardware_display_common_BufferUsage::QTI_ALLOC_UBWC_L_8_TO_5) {
-      return QTI_COMPRESSION_UBWC_LOSSY_8_TO_5;
-    }
-    if (usage & vendor_qti_hardware_display_common_BufferUsage::QTI_ALLOC_UBWC_L_2_TO_1) {
-      return QTI_COMPRESSION_UBWC_LOSSY_2_TO_1;
-    }
-  }
+  const bool lossy_supported = true;
+#else
+  const bool lossy_supported = false;
 #endif
-
-  if (usage & vendor_qti_hardware_display_common_BufferUsage::QTI_ALLOC_UBWC ||
-      usage & vendor_qti_hardware_display_common_BufferUsage::QTI_PRIVATE_ALLOC_UBWC_PI) {
-    return QTI_COMPRESSION_UBWC;
-  }
-  return COMPRESSION_NONE;
+  return static_cast<vendor_qti_hardware_display_common_Compression>(
+      yas_ubwc_get_scheme(static_cast<uint32_t>(format), static_cast<uint64_t>(usage),
+                          lossy_supported));
 }
 
 uint64_t UBWCPolicy::GetMetaPlaneSize(uint64_t width, uint64_t height, uint32_t block_width,
                                       uint32_t block_height, uint64_t stride_align,
                                       uint64_t scanline_align, uint64_t size_align) {
-  uint64_t size = 0;
-  int meta_width = 0;
-  int meta_height = 0;
-  meta_height = ALIGN(((height + block_height - 1) / block_height), scanline_align);
-  meta_width = ALIGN(((width + block_width - 1) / block_width), stride_align);
-  if (OVERFLOW_MUL((uint64_t)meta_width, (uint64_t)meta_height)) {
-    DLOGW("%s: Size overflow! %d x %d", meta_width, meta_height);
-    return 0;
+  uint64_t size = yas_ubwc_meta_plane_size(width, height, block_width, block_height, stride_align,
+                                           scanline_align, size_align);
+  if (size == 0 && width > 0 && height > 0) {
+    DLOGW("%s: Size overflow or invalid alignment! %lu x %lu", __FUNCTION__,
+          static_cast<unsigned long>(width), static_cast<unsigned long>(height));
   }
-  size = static_cast<uint64_t>(ALIGN(((uint64_t)meta_width * (uint64_t)meta_height), size_align));
   return size;
 }
 
 int UBWCPolicy::GetBatchSize(vendor_qti_hardware_display_common_PixelFormatModifier modifier) {
-  int batchsize = 1;
-  switch (modifier) {
-    case PIXEL_FORMAT_MODIFIER_UBWC_FLEX:
-      batchsize = 16;
-      break;
-    case PIXEL_FORMAT_MODIFIER_UBWC_FLEX_2_BATCH:
-      batchsize = 2;
-      break;
-    case PIXEL_FORMAT_MODIFIER_UBWC_FLEX_4_BATCH:
-      batchsize = 4;
-      break;
-    case PIXEL_FORMAT_MODIFIER_UBWC_FLEX_8_BATCH:
-      batchsize = 8;
-      break;
-    default:
-      break;
-  }
-  return batchsize;
+  return yas_ubwc_get_batch_size(static_cast<uint32_t>(modifier));
 }
 
 int UBWCPolicy::OffTargetAlloc(BufferDescriptor desc, AllocData *out_ad,
@@ -288,53 +227,52 @@ Error UBWCPolicy::GetUBWCAlloc(BufferDescriptor desc, UBWCCapabilities caps, All
     DLOGE("Format data plane count %d exceeds max", format_data.planes.size());
     return Error::BAD_VALUE;
   }
-  // TODO: Remove hard-coding
-  int alignment = 4096;
-  int height = desc.height;
   int interlaced = 0;
-  // Divide input height by 2 for interlaced case
   for (auto &type : desc.additionalOptions) {
     if (std::strcmp(type.key, "interlaced") == 0) {
       if (type.value == 1) {
-        height = (height + 1) >> 1;
         interlaced = 1;
-        ;
       }
     }
   }
 
-  MmmColorFormatMapper mapper = MmmColorFormatMapper();
-  int mmm_color_format = 0;
-  vendor_qti_hardware_display_common_PixelFormatModifier pixel_format_modifier =
-      static_cast<vendor_qti_hardware_display_common_PixelFormatModifier>(
-          GetPixelFormatModifier(desc));
-  mmm_color_format = mapper.MapPixelFormatWithMmmColorFormat(
-      desc.format, desc.usage, pixel_format_modifier, true);  // true indicates ubwc is enabled
-  if (mmm_color_format != -1) {
+  const uint32_t modifier = static_cast<uint32_t>(GetPixelFormatModifier(desc));
+#ifdef DRM_FORMAT_MOD_QCOM_LOSSY_8_5
+  const bool lossy_supported = true;
+#else
+  const bool lossy_supported = false;
+#endif
+#ifdef TARGET_INCLUDES_NEO
+  const bool include_4r = false;
+#else
+  const bool include_4r = true;
+#endif
+
+  YasUbwcLayoutResult ubwc_layout = {};
+  const int32_t layout_status = yas_ubwc_compute_layout(
+      static_cast<uint32_t>(desc.format), static_cast<uint64_t>(desc.usage), modifier,
+      static_cast<uint32_t>(desc.width), static_cast<uint32_t>(desc.height),
+      static_cast<uint32_t>(out_layout->bpp), interlaced != 0, lossy_supported, include_4r,
+      &ubwc_layout);
+
+  if (layout_status == YAS_UBWC_LAYOUT_UNSUPPORTED) {
+    DLOGE("Lossy or format not supported for UBWC allocation");
+    return Error::UNSUPPORTED;
+  }
+  if (layout_status == YAS_UBWC_LAYOUT_BAD_VALUE || layout_status == YAS_UBWC_LAYOUT_OVERFLOW) {
+    DLOGE("Overflow or invalid dimensions in UBWC layout calculation");
+    return Error::BAD_VALUE;
+  }
+
+  if (layout_status == YAS_UBWC_LAYOUT_OK) {
     // Double the number of planes to account for meta planes
     out_layout->plane_count = format_data.planes.size() * 2;
-    if (IsYuv(desc.format)) {
-      OVERFLOW_ERR_RETURN(mapper.GetYStride(mmm_color_format, desc.width) * out_layout->bpp,
-                          mapper.GetYScanlines(mmm_color_format, desc.height), OverflowType::MUL);
-    } else if (IsRgb(desc.format)) {
-      OVERFLOW_ERR_RETURN(mapper.GetRgbStride(mmm_color_format, desc.width) * out_layout->bpp,
-                          mapper.GetRgbScanlines(mmm_color_format, desc.height), OverflowType::MUL);
-    } else {
-      DLOGD_IF(enable_logs, "Overflow check skipped for format %d", static_cast<int>(desc.format));
-    }
+    out_ad->size = ubwc_layout.alloc_size_bytes;
 
-    out_ad->size = mapper.GetBufferSize(mmm_color_format, desc.width, height);
-    if ((pixel_format_modifier == PIXEL_FORMAT_MODIFIER_UBWC_FLEX) ||
-        (pixel_format_modifier == PIXEL_FORMAT_MODIFIER_UBWC_FLEX_2_BATCH) ||
-        (pixel_format_modifier == PIXEL_FORMAT_MODIFIER_UBWC_FLEX_4_BATCH) ||
-        (pixel_format_modifier == PIXEL_FORMAT_MODIFIER_UBWC_FLEX_8_BATCH)) {
-      out_ad->size *= GetBatchSize(pixel_format_modifier);
-    }
-    int meta_offset = 0;
-    // Buffer layout
-    for (int plane_index = 0; plane_index < format_data.planes.size(); plane_index++) {
-      int meta_plane_index = plane_index + format_data.planes.size();
-      int data_plane_index = plane_index;
+    // Buffer layout populated from zero-alloc Rust NEON layout result
+    for (size_t plane_index = 0; plane_index < format_data.planes.size(); plane_index++) {
+      const size_t meta_plane_index = plane_index + format_data.planes.size();
+      const size_t data_plane_index = plane_index;
       // Populate fixed data
       out_layout->planes[data_plane_index].component_count =
           format_data.planes[plane_index].components.size();
@@ -361,92 +299,45 @@ Error UBWCPolicy::GetUBWCAlloc(BufferDescriptor desc, UBWCCapabilities caps, All
           format_data.planes[plane_index].horizontal_subsampling;
       out_layout->planes[data_plane_index].vertical_subsampling =
           format_data.planes[plane_index].vertical_subsampling;
+
       vendor_qti_hardware_display_common_PlaneLayoutComponentType component_type =
           format_data.planes[plane_index].components[0].type;
+      const YasUbwcPlaneMetrics *pm = nullptr;
       switch (component_type) {
         case PLANE_LAYOUT_COMPONENT_TYPE_Y:
-          out_layout->planes[data_plane_index].horizontal_stride_in_bytes =
-              mapper.GetYStride(mmm_color_format, desc.width);
-          out_layout->planes[data_plane_index].scanlines =
-              mapper.GetYScanlines(mmm_color_format, height);
-          out_layout->planes[meta_plane_index].horizontal_stride_in_bytes =
-              mapper.GetYMetaStride(mmm_color_format, desc.width);
-          out_layout->planes[meta_plane_index].scanlines =
-              mapper.GetYMetaScanlines(mmm_color_format, height);
-          break;
         case PLANE_LAYOUT_COMPONENT_TYPE_R:
         case PLANE_LAYOUT_COMPONENT_TYPE_G:
         case PLANE_LAYOUT_COMPONENT_TYPE_B:
         case PLANE_LAYOUT_COMPONENT_TYPE_A:
-          out_layout->planes[data_plane_index].horizontal_stride_in_bytes =
-              mapper.GetRgbStride(mmm_color_format, desc.width);
-          out_layout->planes[data_plane_index].scanlines =
-              mapper.GetRgbScanlines(mmm_color_format, height);
-          out_layout->planes[meta_plane_index].horizontal_stride_in_bytes =
-              mapper.GetRgbMetaStride(mmm_color_format, desc.width);
-          out_layout->planes[meta_plane_index].scanlines =
-              mapper.GetRgbMetaScanlines(mmm_color_format, height);
+          pm = &ubwc_layout.planes[0];
           break;
         case PLANE_LAYOUT_COMPONENT_TYPE_CB:
         case PLANE_LAYOUT_COMPONENT_TYPE_CR:
-          out_layout->planes[data_plane_index].horizontal_stride_in_bytes =
-              mapper.GetUVStride(mmm_color_format, desc.width);
-          out_layout->planes[data_plane_index].scanlines =
-              mapper.GetUVScanlines(mmm_color_format, height);
-          out_layout->planes[meta_plane_index].horizontal_stride_in_bytes =
-              mapper.GetUVMetaStride(mmm_color_format, desc.width);
-          out_layout->planes[meta_plane_index].scanlines =
-              mapper.GetUVMetaScanlines(mmm_color_format, height);
+          pm = &ubwc_layout.planes[1];
           break;
         default:
           break;
       }
-      OVERFLOW_ERR_RETURN(out_layout->planes[meta_plane_index].horizontal_stride_in_bytes,
-                          out_layout->planes[meta_plane_index].scanlines, OverflowType::MUL);
-      out_layout->planes[meta_plane_index].size_in_bytes =
-          ALIGN((out_layout->planes[meta_plane_index].horizontal_stride_in_bytes *
-                 out_layout->planes[meta_plane_index].scanlines),
-                alignment);
-      OVERFLOW_ERR_RETURN(out_layout->planes[data_plane_index].horizontal_stride_in_bytes,
-                          out_layout->planes[data_plane_index].scanlines, OverflowType::MUL);
-      out_layout->planes[data_plane_index].size_in_bytes =
-          ALIGN((out_layout->planes[data_plane_index].horizontal_stride_in_bytes *
-                 out_layout->planes[data_plane_index].scanlines),
-                alignment);
+      if (pm != nullptr) {
+        out_layout->planes[data_plane_index].horizontal_stride_in_bytes = pm->data_stride_bytes;
+        out_layout->planes[data_plane_index].scanlines = pm->data_scanlines;
+        out_layout->planes[data_plane_index].size_in_bytes = pm->data_size_bytes;
+        out_layout->planes[data_plane_index].offset_in_bytes = pm->data_offset_bytes;
+        out_layout->planes[meta_plane_index].horizontal_stride_in_bytes = pm->meta_stride_bytes;
+        out_layout->planes[meta_plane_index].scanlines = pm->meta_scanlines;
+        out_layout->planes[meta_plane_index].size_in_bytes = pm->meta_size_bytes;
+        out_layout->planes[meta_plane_index].offset_in_bytes = pm->meta_offset_bytes;
+      }
       DLOGD_IF(enable_logs, "Meta plane size %d, data plane size %d",
                out_layout->planes[meta_plane_index].size_in_bytes,
                out_layout->planes[data_plane_index].size_in_bytes);
-      out_layout->planes[meta_plane_index].offset_in_bytes = meta_offset;
-
-      OVERFLOW_ERR_RETURN(meta_offset, out_layout->planes[meta_plane_index].size_in_bytes,
-                          OverflowType::ADD);
-      OVERFLOW_ERR_RETURN(out_layout->planes[data_plane_index].size_in_bytes,
-                          out_layout->planes[meta_plane_index].size_in_bytes, OverflowType::ADD);
-      OVERFLOW_ERR_RETURN((out_layout->planes[data_plane_index].size_in_bytes +
-                           out_layout->planes[meta_plane_index].size_in_bytes),
-                          meta_offset, OverflowType::ADD);
-      OVERFLOW_ERR_RETURN((out_layout->planes[data_plane_index].size_in_bytes +
-                           out_layout->planes[meta_plane_index].size_in_bytes),
-                          out_layout->size_in_bytes, OverflowType::ADD);
-      out_layout->planes[data_plane_index].offset_in_bytes =
-          meta_offset + out_layout->planes[meta_plane_index].size_in_bytes;
-      meta_offset += (out_layout->planes[meta_plane_index].size_in_bytes +
-                      out_layout->planes[data_plane_index].size_in_bytes);
-      out_layout->size_in_bytes +=
-          out_layout->planes[data_plane_index].size_in_bytes +
-          out_layout->planes[meta_plane_index].size_in_bytes;
-    }
-    if ((pixel_format_modifier == PIXEL_FORMAT_MODIFIER_UBWC_FLEX) ||
-        (pixel_format_modifier == PIXEL_FORMAT_MODIFIER_UBWC_FLEX_2_BATCH) ||
-        (pixel_format_modifier == PIXEL_FORMAT_MODIFIER_UBWC_FLEX_4_BATCH) ||
-        (pixel_format_modifier == PIXEL_FORMAT_MODIFIER_UBWC_FLEX_8_BATCH)) {
-      out_layout->size_in_bytes = out_ad->size;
     }
 
-    out_layout->aligned_width_in_bytes = out_layout->planes[0].horizontal_stride_in_bytes;
+    out_layout->size_in_bytes = ubwc_layout.layout_size_bytes;
+    out_layout->aligned_width_in_bytes = ubwc_layout.aligned_width_bytes;
     DLOGD_IF(enable_logs, "out_layout->aligned_width_in_bytes %d, out_layout->size_in_bytes %d",
              out_layout->aligned_width_in_bytes, out_layout->size_in_bytes);
-    out_layout->aligned_height = out_layout->planes[0].scanlines;
+    out_layout->aligned_height = ubwc_layout.aligned_height;
   } else {
     // TODO: meta plane handling (if needed)
     DLOGD_IF(enable_logs, "using graphics to get UBWC allocation");

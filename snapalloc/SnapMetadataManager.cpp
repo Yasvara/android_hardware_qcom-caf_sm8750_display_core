@@ -7,10 +7,27 @@
 #include "PixelFormat.h"
 #include "Rect.h"
 #include "SnapUtils.h"
+#include "yasvara_snap_meta_rs.h"
 
 #include <unordered_map>
 
 namespace snapalloc {
+
+namespace {
+
+static_assert(sizeof(bool) == sizeof(uint8_t), "SnapMetadata bool flags must be 1 byte");
+static_assert(sizeof(vendor_qti_hardware_display_common_Rect) == 16,
+              "Rect must be 16 bytes for NEON copy");
+static_assert(sizeof(vendor_qti_hardware_display_common_Dataspace) == 12,
+              "Dataspace must be 12 bytes");
+
+inline Error CopyMetaBlock(void *dst, const void *src, size_t len) {
+  int32_t rc = yasvara_snap_meta_copy_block(static_cast<uint8_t *>(dst),
+                                            static_cast<const uint8_t *>(src), len);
+  return (rc == YAS_SNAP_META_OK) ? Error::NONE : Error::BAD_VALUE;
+}
+
+}  // namespace
 
 SnapMetadataManager *SnapMetadataManager::instance_{nullptr};
 std::mutex SnapMetadataManager::metadata_mgr_mutex_;
@@ -261,13 +278,11 @@ Error SnapMetadataManager::ThreeDimensionalRefInfoHelper(SnapMetadata *metadata,
                                                          SnapHandleInternal *handle, void *in_set,
                                                          void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_ThreeDimensionalRefInfo *>(out_get) =
-        metadata->three_dimensional_ref_info;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->three_dimensional_ref_info,
+                         sizeof(vendor_qti_hardware_display_common_ThreeDimensionalRefInfo));
   } else if (in_set != nullptr) {
-    metadata->three_dimensional_ref_info =
-        *static_cast<vendor_qti_hardware_display_common_ThreeDimensionalRefInfo *>(in_set);
-    return Error::NONE;
+    return CopyMetaBlock(&metadata->three_dimensional_ref_info, in_set,
+                         sizeof(vendor_qti_hardware_display_common_ThreeDimensionalRefInfo));
   }
   return Error::BAD_VALUE;
 }
@@ -398,8 +413,8 @@ Error SnapMetadataManager::PlaneLayoutsHelper(SnapMetadata *metadata, SnapHandle
       }
       *static_cast<vendor_qti_hardware_display_common_BufferLayout *>(out_get) = layout;
     } else {
-      *static_cast<vendor_qti_hardware_display_common_BufferLayout *>(out_get) =
-          metadata->buffer_layout;
+      return CopyMetaBlock(out_get, &metadata->buffer_layout,
+                           sizeof(vendor_qti_hardware_display_common_BufferLayout));
     }
 
     return Error::NONE;
@@ -412,11 +427,13 @@ Error SnapMetadataManager::PlaneLayoutsHelper(SnapMetadata *metadata, SnapHandle
 Error SnapMetadataManager::CropHelper(SnapMetadata *metadata, SnapHandleInternal *handle,
                                       void *in_set, void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_Rect *>(out_get) = metadata->crop;
-    return Error::NONE;
+    int32_t rc = yasvara_snap_meta_copy_rect16(static_cast<int32_t *>(out_get),
+                                               reinterpret_cast<const int32_t *>(&metadata->crop));
+    return (rc == YAS_SNAP_META_OK) ? Error::NONE : Error::BAD_VALUE;
   } else if (in_set != nullptr) {
-    metadata->crop = *static_cast<vendor_qti_hardware_display_common_Rect *>(in_set);
-    return Error::NONE;
+    int32_t rc = yasvara_snap_meta_copy_rect16(reinterpret_cast<int32_t *>(&metadata->crop),
+                                               static_cast<const int32_t *>(in_set));
+    return (rc == YAS_SNAP_META_OK) ? Error::NONE : Error::BAD_VALUE;
   }
   return Error::BAD_VALUE;
 }
@@ -424,14 +441,15 @@ Error SnapMetadataManager::CropHelper(SnapMetadata *metadata, SnapHandleInternal
 Error SnapMetadataManager::DataspaceHelper(SnapMetadata *metadata, SnapHandleInternal *handle,
                                            void *in_set, void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_Dataspace *>(out_get) =
-        metadata->color.dataspace;
-    return Error::NONE;
+    int32_t rc = yasvara_snap_meta_copy_dataspace(
+        static_cast<int32_t *>(out_get),
+        reinterpret_cast<const int32_t *>(&metadata->color.dataspace));
+    return (rc == YAS_SNAP_META_OK) ? Error::NONE : Error::BAD_VALUE;
   } else if (in_set != nullptr) {
-    // TODO: Add combination validation if needed
-    metadata->color.dataspace =
-        *static_cast<vendor_qti_hardware_display_common_Dataspace *>(in_set);
-    return Error::NONE;
+    int32_t rc = yasvara_snap_meta_copy_dataspace(
+        reinterpret_cast<int32_t *>(&metadata->color.dataspace),
+        static_cast<const int32_t *>(in_set));
+    return (rc == YAS_SNAP_META_OK) ? Error::NONE : Error::BAD_VALUE;
   }
   return Error::BAD_VALUE;
 }
@@ -506,13 +524,11 @@ Error SnapMetadataManager::GraphicsMetadataHelper(SnapMetadata *metadata,
                                                   SnapHandleInternal *handle, void *in_set,
                                                   void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_GraphicsMetadata *>(out_get) =
-        metadata->graphics_metadata;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->graphics_metadata,
+                         sizeof(vendor_qti_hardware_display_common_GraphicsMetadata));
   } else if (in_set != nullptr) {
-    metadata->graphics_metadata =
-        *static_cast<vendor_qti_hardware_display_common_GraphicsMetadata *>(in_set);
-    return Error::NONE;
+    return CopyMetaBlock(&metadata->graphics_metadata, in_set,
+                         sizeof(vendor_qti_hardware_display_common_GraphicsMetadata));
   }
   return Error::BAD_VALUE;
 }
@@ -521,23 +537,9 @@ Error SnapMetadataManager::UBWCCRStatsInfoHelper(SnapMetadata *metadata, SnapHan
                                                  void *in_set, void *out_get,
                                                  BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    vendor_qti_hardware_display_common_UBWCStats *snap_ubwc_stats =
-        static_cast<vendor_qti_hardware_display_common_UBWCStats *>(out_get);
-    int numelems =
-        sizeof(metadata->ubwcCRStats) / sizeof(vendor_qti_hardware_display_common_UBWCStats);
-    for (int i = 0; i < numelems; i++) {
-      snap_ubwc_stats[i] = metadata->ubwcCRStats[i];
-    }
-    return Error::NONE;
+    return CopyMetaBlock(out_get, metadata->ubwcCRStats, sizeof(metadata->ubwcCRStats));
   } else if (in_set != nullptr) {
-    vendor_qti_hardware_display_common_UBWCStats *stats =
-        static_cast<vendor_qti_hardware_display_common_UBWCStats *>(in_set);
-    int numelems =
-        sizeof(metadata->ubwcCRStats) / sizeof(vendor_qti_hardware_display_common_UBWCStats);
-    for (int i = 0; i < numelems; i++) {
-      metadata->ubwcCRStats[i] = stats[i];
-    }
-    return Error::NONE;
+    return CopyMetaBlock(metadata->ubwcCRStats, in_set, sizeof(metadata->ubwcCRStats));
   }
   return Error::BAD_VALUE;
 }
@@ -598,11 +600,16 @@ Error SnapMetadataManager::CVPMetadataHelper(SnapMetadata *metadata, SnapHandleI
                                              void *in_set, void *out_get,
                                              BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_CVPMetadata *>(out_get) = metadata->cvpMetadata;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->cvpMetadata,
+                         sizeof(vendor_qti_hardware_display_common_CVPMetadata));
   } else if (in_set != nullptr) {
-    metadata->cvpMetadata = *static_cast<vendor_qti_hardware_display_common_CVPMetadata *>(in_set);
-    return Error::NONE;
+    const auto *cvp_in =
+        static_cast<const vendor_qti_hardware_display_common_CVPMetadata *>(in_set);
+    if (yasvara_snap_meta_validate_cvp(cvp_in->size, QTI_CVP_METADATA_SIZE) != YAS_SNAP_META_OK) {
+      return Error::BAD_VALUE;
+    }
+    return CopyMetaBlock(&metadata->cvpMetadata, in_set,
+                         sizeof(vendor_qti_hardware_display_common_CVPMetadata));
   }
   return Error::BAD_VALUE;
 }
@@ -611,13 +618,11 @@ Error SnapMetadataManager::VideoHistogramStatsHelper(SnapMetadata *metadata,
                                                      SnapHandleInternal *handle, void *in_set,
                                                      void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_VideoHistogramMetadata *>(out_get) =
-        metadata->video_histogram_stats;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->video_histogram_stats,
+                         sizeof(vendor_qti_hardware_display_common_VideoHistogramMetadata));
   } else if (in_set != nullptr) {
-    metadata->video_histogram_stats =
-        *static_cast<vendor_qti_hardware_display_common_VideoHistogramMetadata *>(in_set);
-    return Error::NONE;
+    return CopyMetaBlock(&metadata->video_histogram_stats, in_set,
+                         sizeof(vendor_qti_hardware_display_common_VideoHistogramMetadata));
   }
   return Error::BAD_VALUE;
 }
@@ -690,8 +695,8 @@ Error SnapMetadataManager::StandardMetadataStatusHelper(SnapMetadata *metadata,
                                                         SnapHandleInternal *handle, void *in_set,
                                                         void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    std::memcpy(out_get, metadata->isStandardMetadataSet, sizeof(bool) * METADATA_SET_SIZE);
-    return Error::NONE;
+    return CopyMetaBlock(out_get, metadata->isStandardMetadataSet,
+                         sizeof(bool) * METADATA_SET_SIZE);
   }
   return Error::BAD_VALUE;
 }
@@ -700,8 +705,8 @@ Error SnapMetadataManager::VendorMetadataStatusHelper(SnapMetadata *metadata,
                                                       SnapHandleInternal *handle, void *in_set,
                                                       void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    std::memcpy(out_get, metadata->isVendorMetadataSet, sizeof(bool) * METADATA_SET_SIZE);
-    return Error::NONE;
+    return CopyMetaBlock(out_get, metadata->isVendorMetadataSet,
+                         sizeof(bool) * METADATA_SET_SIZE);
   }
   return Error::BAD_VALUE;
 }
@@ -720,13 +725,11 @@ Error SnapMetadataManager::VideoTSInfoHelper(SnapMetadata *metadata, SnapHandleI
                                              void *in_set, void *out_get,
                                              BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_VideoTimestampInfo *>(out_get) =
-        metadata->videoTsInfo;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->videoTsInfo,
+                         sizeof(vendor_qti_hardware_display_common_VideoTimestampInfo));
   } else if (in_set != nullptr) {
-    metadata->videoTsInfo =
-        *static_cast<vendor_qti_hardware_display_common_VideoTimestampInfo *>(in_set);
-    return Error::NONE;
+    return CopyMetaBlock(&metadata->videoTsInfo, in_set,
+                         sizeof(vendor_qti_hardware_display_common_VideoTimestampInfo));
   }
   return Error::BAD_VALUE;
 }
@@ -790,21 +793,11 @@ Error SnapMetadataManager::BufferPermissionHelper(SnapMetadata *metadata,
                                                   SnapHandleInternal *handle, void *in_set,
                                                   void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    vendor_qti_hardware_display_common_BufferPermission *buf_perm =
-        reinterpret_cast<vendor_qti_hardware_display_common_BufferPermission *>(out_get);
-    int numelems =
-        sizeof(metadata->bufferPerm) / sizeof(vendor_qti_hardware_display_common_BufferPermission);
-    for (int i = 0; i < numelems; i++) {
-      buf_perm[i] = metadata->bufferPerm[i];
-    }
-    return Error::NONE;
+    return CopyMetaBlock(out_get, metadata->bufferPerm, sizeof(metadata->bufferPerm));
   } else if (in_set != nullptr) {
-    vendor_qti_hardware_display_common_BufferPermission *buf_perm =
-        reinterpret_cast<vendor_qti_hardware_display_common_BufferPermission *>(in_set);
-    int numelems =
-        sizeof(metadata->bufferPerm) / sizeof(vendor_qti_hardware_display_common_BufferPermission);
-    for (int i = 0; i < numelems; i++) {
-      metadata->bufferPerm[i] = buf_perm[i];
+    Error copy_err = CopyMetaBlock(metadata->bufferPerm, in_set, sizeof(metadata->bufferPerm));
+    if (copy_err != Error::NONE) {
+      return copy_err;
     }
     if (mem_allocator_ != nullptr) {
       return mem_allocator_->SetBufferPermission(handle->fd(), &metadata->bufferPerm[0],
@@ -841,36 +834,28 @@ Error SnapMetadataManager::TimedRenderingHelper(SnapMetadata *metadata, SnapHand
 Error SnapMetadataManager::CustomContentMetadataHelper(SnapMetadata *metadata,
                                                        SnapHandleInternal *handle, void *in_set,
                                                        void *out_get, BufferDescriptor *buf_des) {
+  constexpr size_t kCustomContentSize =
+      sizeof(vendor_qti_hardware_display_common_CustomContentMetadata);
   if (out_get != nullptr) {
-    if (handle->custom_content_md_region_base() == 0 ||
-        handle->custom_content_md_reserved_size() !=
-            sizeof(vendor_qti_hardware_display_common_CustomContentMetadata)) {
+    if (yasvara_snap_meta_validate_custom_region(handle->custom_content_md_region_base(),
+                                                 handle->custom_content_md_reserved_size(),
+                                                 kCustomContentSize) != YAS_SNAP_META_OK) {
       return Error::UNSUPPORTED;
-    } else {
-      void *custom_content_metadata_ptr =
-          reinterpret_cast<void *>(handle->custom_content_md_region_base());
-      memcpy(out_get, custom_content_metadata_ptr,
-             sizeof(vendor_qti_hardware_display_common_CustomContentMetadata));
     }
-    return Error::NONE;
+    const void *custom_content_metadata_ptr =
+        reinterpret_cast<const void *>(handle->custom_content_md_region_base());
+    return CopyMetaBlock(out_get, custom_content_metadata_ptr, kCustomContentSize);
   } else if (in_set != nullptr) {
-    if (handle->custom_content_md_region_base() == 0 ||
-        handle->custom_content_md_reserved_size() !=
-            sizeof(vendor_qti_hardware_display_common_CustomContentMetadata)) {
+    if (yasvara_snap_meta_validate_custom_region(handle->custom_content_md_region_base(),
+                                                 handle->custom_content_md_reserved_size(),
+                                                 kCustomContentSize) != YAS_SNAP_META_OK) {
       return Error::UNSUPPORTED;
-    } else {
-      void *custom_content_metadata_ptr =
-          reinterpret_cast<void *>(handle->custom_content_md_region_base());
-      vendor_qti_hardware_display_common_CustomContentMetadata *c_md_out =
-          reinterpret_cast<vendor_qti_hardware_display_common_CustomContentMetadata *>(
-              custom_content_metadata_ptr);
-      vendor_qti_hardware_display_common_CustomContentMetadata *c_md_in =
-          reinterpret_cast<vendor_qti_hardware_display_common_CustomContentMetadata *>(in_set);
-      // set metadata for metadata type CUSTOM_CONTENT_METADATA
-      metadata->is_format_SMPTE2094_10 = false;
-      memcpy(c_md_out, c_md_in, sizeof(*c_md_in));
     }
-    return Error::NONE;
+    void *custom_content_metadata_ptr =
+        reinterpret_cast<void *>(handle->custom_content_md_region_base());
+    // set metadata for metadata type CUSTOM_CONTENT_METADATA
+    metadata->is_format_SMPTE2094_10 = false;
+    return CopyMetaBlock(custom_content_metadata_ptr, in_set, kCustomContentSize);
   }
   return Error::BAD_VALUE;
 }
@@ -880,60 +865,50 @@ Error SnapMetadataManager::SMPTE2094_10Helper(SnapMetadata *metadata, SnapHandle
                                               BufferDescriptor *buf_des) {
   if (handle->custom_content_md_region_base() == 0) {
     if (out_get != nullptr) {
-      void *custom_content_metadata_ptr =
-          reinterpret_cast<void *>(metadata->custom_content_metadata.data());
+      const void *custom_content_metadata_ptr =
+          reinterpret_cast<const void *>(metadata->custom_content_metadata.data());
       size_t custom_metadata_size = metadata->custom_content_metadata.size() * sizeof(uint8_t);
 
       vendor_qti_hardware_display_common_CustomContentMetadata *c_md_out =
           reinterpret_cast<vendor_qti_hardware_display_common_CustomContentMetadata *>(out_get);
       c_md_out->size = metadata->custom_content_metadata.size();
-      memcpy(c_md_out->metadataPayload, custom_content_metadata_ptr, custom_metadata_size);
-      return Error::NONE;
+      return CopyMetaBlock(c_md_out->metadataPayload, custom_content_metadata_ptr,
+                           custom_metadata_size);
     } else if (in_set != nullptr) {
       vendor_qti_hardware_display_common_CustomContentMetadata *c_md_in =
           reinterpret_cast<vendor_qti_hardware_display_common_CustomContentMetadata *>(in_set);
       metadata->custom_content_metadata.resize(sizeof(c_md_in->metadataPayload));
       void *custom_content_metadata_ptr =
           reinterpret_cast<void *>(metadata->custom_content_metadata.data());
-      size_t custom_metadata_size = metadata->custom_content_metadata.size();
-      vendor_qti_hardware_display_common_CustomContentMetadata *c_md_out =
-          reinterpret_cast<vendor_qti_hardware_display_common_CustomContentMetadata *>(
-              custom_content_metadata_ptr);
       // set metadata for metadata type SMPTE2094_10
       metadata->is_format_SMPTE2094_10 = true;
-      memcpy(custom_content_metadata_ptr, c_md_in->metadataPayload,
-             sizeof(*c_md_in->metadataPayload));
-      return Error::NONE;
+      return CopyMetaBlock(custom_content_metadata_ptr, c_md_in->metadataPayload,
+                           sizeof(*c_md_in->metadataPayload));
     }
     return Error::BAD_VALUE;
   }
 
-  if (handle->custom_content_md_reserved_size() !=
-      sizeof(vendor_qti_hardware_display_common_CustomContentMetadata)) {
+  constexpr size_t custom_metadata_size =
+      sizeof(vendor_qti_hardware_display_common_CustomContentMetadata);
+  if (yasvara_snap_meta_validate_custom_region(handle->custom_content_md_region_base(),
+                                               handle->custom_content_md_reserved_size(),
+                                               custom_metadata_size) != YAS_SNAP_META_OK) {
     return Error::UNSUPPORTED;
   }
 
   void *custom_content_metadata_ptr =
       reinterpret_cast<void *>(handle->custom_content_md_region_base());
-  size_t custom_metadata_size = sizeof(vendor_qti_hardware_display_common_CustomContentMetadata);
 
   if (out_get != nullptr) {
     if (handle->custom_content_md_region_base() && !metadata->is_format_SMPTE2094_10) {
       // metadata is set for metadata type CUSTOM_CONTENT_METADATA
       return Error::UNSUPPORTED;
     }
-    memcpy(out_get, custom_content_metadata_ptr, custom_metadata_size);
-    return Error::NONE;
+    return CopyMetaBlock(out_get, custom_content_metadata_ptr, custom_metadata_size);
   } else if (in_set != nullptr) {
-    vendor_qti_hardware_display_common_CustomContentMetadata *c_md_out =
-        reinterpret_cast<vendor_qti_hardware_display_common_CustomContentMetadata *>(
-            custom_content_metadata_ptr);
-    vendor_qti_hardware_display_common_CustomContentMetadata *c_md_in =
-        reinterpret_cast<vendor_qti_hardware_display_common_CustomContentMetadata *>(in_set);
     // set metadata for metadata type SMPTE2094_10
     metadata->is_format_SMPTE2094_10 = true;
-    memcpy(c_md_out, c_md_in, sizeof(*c_md_in));
-    return Error::NONE;
+    return CopyMetaBlock(custom_content_metadata_ptr, in_set, custom_metadata_size);
   }
   return Error::BAD_VALUE;
 }
@@ -942,13 +917,11 @@ Error SnapMetadataManager::VideoTranscodeStatsHelper(SnapMetadata *metadata,
                                                      SnapHandleInternal *handle, void *in_set,
                                                      void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_VideoTranscodeStatsMetadata *>(out_get) =
-        metadata->video_transcode_stats;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->video_transcode_stats,
+                         sizeof(vendor_qti_hardware_display_common_VideoTranscodeStatsMetadata));
   } else if (in_set != nullptr) {
-    metadata->video_transcode_stats =
-        *static_cast<vendor_qti_hardware_display_common_VideoTranscodeStatsMetadata *>(in_set);
-    return Error::NONE;
+    return CopyMetaBlock(&metadata->video_transcode_stats, in_set,
+                         sizeof(vendor_qti_hardware_display_common_VideoTranscodeStatsMetadata));
   }
   return Error::BAD_VALUE;
 }
@@ -1001,13 +974,11 @@ Error SnapMetadataManager::MasteringDisplayHelper(SnapMetadata *metadata,
                                                   SnapHandleInternal *handle, void *in_set,
                                                   void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_QtiMasteringDisplay *>(out_get) =
-        metadata->color.masteringDisplayInfo;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->color.masteringDisplayInfo,
+                         sizeof(vendor_qti_hardware_display_common_QtiMasteringDisplay));
   } else if (in_set != nullptr) {
-    metadata->color.masteringDisplayInfo =
-        *static_cast<vendor_qti_hardware_display_common_QtiMasteringDisplay *>(in_set);
-    return Error::NONE;
+    return CopyMetaBlock(&metadata->color.masteringDisplayInfo, in_set,
+                         sizeof(vendor_qti_hardware_display_common_QtiMasteringDisplay));
   }
   return Error::BAD_VALUE;
 }
@@ -1016,13 +987,11 @@ Error SnapMetadataManager::ContentLightLevelHelper(SnapMetadata *metadata,
                                                    SnapHandleInternal *handle, void *in_set,
                                                    void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_QtiContentLightLevel *>(out_get) =
-        metadata->color.contentLightLevel;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->color.contentLightLevel,
+                         sizeof(vendor_qti_hardware_display_common_QtiContentLightLevel));
   } else if (in_set != nullptr) {
-    metadata->color.contentLightLevel =
-        *static_cast<vendor_qti_hardware_display_common_QtiContentLightLevel *>(in_set);
-    return Error::NONE;
+    return CopyMetaBlock(&metadata->color.contentLightLevel, in_set,
+                         sizeof(vendor_qti_hardware_display_common_QtiContentLightLevel));
   }
   return Error::BAD_VALUE;
 }
@@ -1031,13 +1000,18 @@ Error SnapMetadataManager::DynamicMetadataHelper(SnapMetadata *metadata, SnapHan
                                                  void *in_set, void *out_get,
                                                  BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_QtiDynamicMetadata *>(out_get) =
-        metadata->color.dynamicMetadata;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->color.dynamicMetadata,
+                         sizeof(vendor_qti_hardware_display_common_QtiDynamicMetadata));
   } else if (in_set != nullptr) {
-    metadata->color.dynamicMetadata =
-        *static_cast<vendor_qti_hardware_display_common_QtiDynamicMetadata *>(in_set);
-    return Error::NONE;
+    const auto *dyn_in =
+        static_cast<const vendor_qti_hardware_display_common_QtiDynamicMetadata *>(in_set);
+    if (yasvara_snap_meta_validate_dynamic_hdr(dyn_in->dynamicMetaDataValid ? 1 : 0,
+                                               dyn_in->dynamicMetaDataLen,
+                                               QTI_HDR_DYNAMIC_META_DATA_SZ) != YAS_SNAP_META_OK) {
+      return Error::BAD_VALUE;
+    }
+    return CopyMetaBlock(&metadata->color.dynamicMetadata, in_set,
+                         sizeof(vendor_qti_hardware_display_common_QtiDynamicMetadata));
   }
   return Error::BAD_VALUE;
 }
@@ -1061,13 +1035,11 @@ Error SnapMetadataManager::ColorRemappingInfoHelper(SnapMetadata *metadata,
                                                     SnapHandleInternal *handle, void *in_set,
                                                     void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_QtiColorRemappingInfo *>(out_get) =
-        metadata->color.cRI;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->color.cRI,
+                         sizeof(vendor_qti_hardware_display_common_QtiColorRemappingInfo));
   } else if (in_set != nullptr) {
-    metadata->color.cRI =
-        *static_cast<vendor_qti_hardware_display_common_QtiColorRemappingInfo *>(in_set);
-    return Error::NONE;
+    return CopyMetaBlock(&metadata->color.cRI, in_set,
+                         sizeof(vendor_qti_hardware_display_common_QtiColorRemappingInfo));
   }
   return Error::BAD_VALUE;
 }
@@ -1076,13 +1048,11 @@ Error SnapMetadataManager::AnamorphicCompressionHelper(SnapMetadata *metadata,
                                                        SnapHandleInternal *handle, void *in_set,
                                                        void *out_get, BufferDescriptor *buf_des) {
   if (out_get != nullptr) {
-    *static_cast<vendor_qti_hardware_display_common_QtiAnamorphicMetadata *>(out_get) =
-        metadata->anamorphic_compression;
-    return Error::NONE;
+    return CopyMetaBlock(out_get, &metadata->anamorphic_compression,
+                         sizeof(vendor_qti_hardware_display_common_QtiAnamorphicMetadata));
   } else if (in_set != nullptr) {
-    metadata->anamorphic_compression =
-        *static_cast<vendor_qti_hardware_display_common_QtiAnamorphicMetadata *>(in_set);
-    return Error::NONE;
+    return CopyMetaBlock(&metadata->anamorphic_compression, in_set,
+                         sizeof(vendor_qti_hardware_display_common_QtiAnamorphicMetadata));
   }
   return Error::BAD_VALUE;
 }
@@ -1184,6 +1154,12 @@ Error SnapMetadataManager::HeapNameHelper(SnapMetadata *metadata, SnapHandleInte
 
 uint64_t SnapMetadataManager::GetMetaDataSize(uint64_t reserved_region_size,
                                               uint64_t custom_content_md_region_size) {
+  uint64_t total_size = 0;
+  if (yasvara_snap_meta_calc_total_size(sizeof(SnapMetadata), reserved_region_size,
+                                        custom_content_md_region_size, PAGE_SIZE,
+                                        &total_size) == YAS_SNAP_META_OK) {
+    return total_size;
+  }
   return static_cast<uint64_t>(ROUND_UP_PAGESIZE(sizeof(SnapMetadata) + reserved_region_size +
                                                  custom_content_md_region_size));
 }
@@ -1245,27 +1221,25 @@ Error SnapMetadataManager::InitializeMetadata(
   }
 
   // Populate name
-  auto name_length = std::min(std::string(out_desc.name).size(), static_cast<size_t>(QTI_MAX_NAME_LEN - 1));
-  memcpy(data->name, std::string(out_desc.name).data(), name_length);
-  data->name[name_length] = '\0';
+  std::string desc_name(out_desc.name);
+  yasvara_snap_meta_copy_cstr(data->name, QTI_MAX_NAME_LEN, desc_name.data(), desc_name.size());
 
   // Populate Buffer Layout
-  memcpy(&data->buffer_layout, layout, sizeof(vendor_qti_hardware_display_common_BufferLayout));
+  CopyMetaBlock(&data->buffer_layout, layout,
+                sizeof(vendor_qti_hardware_display_common_BufferLayout));
 
   // Populate Crop
-  data->crop.top = 0;
-  data->crop.left = 0;
-  data->crop.right = static_cast<int32_t>(hnd->aligned_width_in_pixels());
-  data->crop.bottom = static_cast<int32_t>(hnd->aligned_height());
+  const int32_t init_crop[4] = {0, 0, static_cast<int32_t>(hnd->aligned_width_in_pixels()),
+                                static_cast<int32_t>(hnd->aligned_height())};
+  yasvara_snap_meta_copy_rect16(reinterpret_cast<int32_t *>(&data->crop), init_crop);
 
   // Populate reserved region
   data->reservedSize = std::min(static_cast<uint64_t>(hnd->reserved_size()),
                                 static_cast<uint64_t>(RESERVED_REGION_SIZE));
 
   // Populate heap name
-  auto heap_name_length = std::min(ad.heap_name.size(), static_cast<size_t>(QTI_MAX_NAME_LEN - 1));
-  memcpy(data->heapName, ad.heap_name.data(), heap_name_length);
-  data->heapName[heap_name_length] = '\0';
+  yasvara_snap_meta_copy_cstr(data->heapName, QTI_MAX_NAME_LEN, ad.heap_name.data(),
+                              ad.heap_name.size());
 
   // Populate pixel format requested
   data->pixel_format_requested = pixel_format_requested;
@@ -1377,15 +1351,83 @@ int SnapMetadataManager::GetDRMFormat(vendor_qti_hardware_display_common_PixelFo
   return 0;
 }
 
+#define YAS_SNAP_META_HELPER_TABLE                                                    \
+  static constexpr MetadataHelper kHelperTable[YAS_SNAP_META_SLOT_COUNT] = {          \
+      &SnapMetadataManager::BufferIDHelper,                                           \
+      &SnapMetadataManager::NameHelper,                                               \
+      &SnapMetadataManager::WidthHelper,                                              \
+      &SnapMetadataManager::HeightHelper,                                             \
+      &SnapMetadataManager::LayerCountHelper,                                         \
+      &SnapMetadataManager::PixelFormatRequestedHelper,                               \
+      &SnapMetadataManager::PixelFormatFourCCHelper,                                  \
+      &SnapMetadataManager::DRMPixelFormatModifierHelper,                             \
+      &SnapMetadataManager::UsageHelper,                                              \
+      &SnapMetadataManager::AllocationSizeHelper,                                     \
+      &SnapMetadataManager::ProtectedContentHelper,                                   \
+      &SnapMetadataManager::CompressionHelper,                                        \
+      &SnapMetadataManager::InterlacedHelper,                                         \
+      &SnapMetadataManager::ChromaSitingHelper,                                       \
+      &SnapMetadataManager::PlaneLayoutsHelper,                                       \
+      &SnapMetadataManager::CropHelper,                                               \
+      &SnapMetadataManager::DataspaceHelper,                                          \
+      &SnapMetadataManager::BlendModeHelper,                                          \
+      &SnapMetadataManager::AlignedWidthInPixelsHelper,                               \
+      &SnapMetadataManager::VTTimestampHelper,                                        \
+      &SnapMetadataManager::PPParamInterlacedHelper,                                  \
+      &SnapMetadataManager::VideoPerfModeHelper,                                      \
+      &SnapMetadataManager::GraphicsMetadataHelper,                                   \
+      &SnapMetadataManager::UBWCCRStatsInfoHelper,                                    \
+      &SnapMetadataManager::RefreshRateHelper,                                        \
+      &SnapMetadataManager::MapSecureBufferHelper,                                    \
+      &SnapMetadataManager::LinearFormatHelper,                                       \
+      &SnapMetadataManager::SingleBufferModeHelper,                                   \
+      &SnapMetadataManager::CVPMetadataHelper,                                        \
+      &SnapMetadataManager::VideoHistogramStatsHelper,                                \
+      &SnapMetadataManager::FDHelper,                                                 \
+      &SnapMetadataManager::AlignedWidthInPixelsHelper,                               \
+      &SnapMetadataManager::AlignedHeightInPixelsHelper,                              \
+      &SnapMetadataManager::StandardMetadataStatusHelper,                             \
+      &SnapMetadataManager::VendorMetadataStatusHelper,                               \
+      &SnapMetadataManager::BufferTypeHelper,                                         \
+      &SnapMetadataManager::VideoTSInfoHelper,                                        \
+      &SnapMetadataManager::CustomDimensionsStrideHelper,                             \
+      &SnapMetadataManager::CustomDimensionsHeightHelper,                             \
+      &SnapMetadataManager::RGBDataAddressHelper,                                     \
+      &SnapMetadataManager::BufferPermissionHelper,                                   \
+      &SnapMetadataManager::MemHandleHelper,                                          \
+      &SnapMetadataManager::TimedRenderingHelper,                                     \
+      &SnapMetadataManager::CustomContentMetadataHelper,                              \
+      &SnapMetadataManager::VideoTranscodeStatsHelper,                                \
+      &SnapMetadataManager::EarlyNotifyLineCountHelper,                               \
+      &SnapMetadataManager::ReservedRegionHelper,                                     \
+      &SnapMetadataManager::FormatModifierHelper,                                     \
+      &SnapMetadataManager::MasteringDisplayHelper,                                   \
+      &SnapMetadataManager::ContentLightLevelHelper,                                  \
+      &SnapMetadataManager::DynamicMetadataHelper,                                    \
+      &SnapMetadataManager::MatrixCoefficientsHelper,                                 \
+      &SnapMetadataManager::ColorRemappingInfoHelper,                                 \
+      &SnapMetadataManager::BaseAddressHelper,                                        \
+      &SnapMetadataManager::IsUBWCHelper,                                             \
+      &SnapMetadataManager::IsTileRenderedHelper,                                     \
+      &SnapMetadataManager::IsCachedHelper,                                           \
+      &SnapMetadataManager::HeapNameHelper,                                           \
+      &SnapMetadataManager::PixelFormatAllocatedHelper,                               \
+      &SnapMetadataManager::BufferDequeueDurationHelper,                              \
+      &SnapMetadataManager::AnamorphicCompressionHelper,                              \
+      &SnapMetadataManager::BaseViewHelper,                                           \
+      &SnapMetadataManager::MultiViewHelper,                                          \
+      &SnapMetadataManager::ThreeDimensionalRefInfoHelper,                            \
+      &SnapMetadataManager::SMPTE2094_10Helper,                                       \
+  }
+
 Error SnapMetadataManager::IsMetadataTypeSettable(
     vendor_qti_hardware_display_common_MetadataType type, bool *out) {
-  *out = false;
-  auto metadatatype_traits = metadatatype_traits_map.find(type);
-  if (metadatatype_traits != metadatatype_traits_map.end()) {
-    if (metadatatype_traits->second.is_settable) {
-      *out = true;
-    }
-  } else {
+  uint8_t is_settable = 0;
+  int32_t rc = yasvara_snap_meta_is_settable(static_cast<int32_t>(type), &is_settable);
+  if (out != nullptr) {
+    *out = (is_settable != 0);
+  }
+  if (rc != YAS_SNAP_META_OK) {
     DLOGW("Metadata type %d not found in metadatatype traits map", static_cast<int>(type));
     return Error::BAD_VALUE;
   }
@@ -1399,22 +1441,19 @@ Error SnapMetadataManager::Get(SnapHandleInternal *hnd,
     return Error::UNSUPPORTED;
   }
 
-  auto ret = Error::BAD_VALUE;
-
   SnapMetadata *metadata = reinterpret_cast<SnapMetadata *>(hnd->base_metadata());
   if (metadata == nullptr) {
     DLOGE("%s: Invalid metadata address", __FUNCTION__);
-    return ret;
+    return Error::BAD_VALUE;
   }
 
-  if (metadata_helper_function_map.find(type) != metadata_helper_function_map.end()) {
-    MetadataHelper metadata_helper_func = metadata_helper_function_map[type];
-    auto err =
-        ((this->*metadata_helper_func)(metadata, hnd, nullptr, out, nullptr));
-    return err;
-  } else {
-    return Error::UNSUPPORTED;
+  const int32_t slot = yasvara_snap_meta_dispatch_slot(static_cast<int32_t>(type));
+  if (slot >= 0 && static_cast<uint32_t>(slot) < YAS_SNAP_META_SLOT_COUNT) {
+    YAS_SNAP_META_HELPER_TABLE;
+    MetadataHelper metadata_helper_func = kHelperTable[slot];
+    return (this->*metadata_helper_func)(metadata, hnd, nullptr, out, nullptr);
   }
+  return Error::UNSUPPORTED;
 }
 
 Error SnapMetadataManager::ValidateAndMap(SnapHandleInternal *hnd) {
@@ -1487,12 +1526,14 @@ Error SnapMetadataManager::Set(SnapHandleInternal *hnd,
     return Error::NONE;
   }
 
-  if (metadata_helper_function_map.find(type) != metadata_helper_function_map.end()) {
+  const int32_t slot = yasvara_snap_meta_dispatch_slot(static_cast<int32_t>(type));
+  if (slot >= 0 && static_cast<uint32_t>(slot) < YAS_SNAP_META_SLOT_COUNT) {
     SetMetadataState(metadata, type, true);
-    MetadataHelper metadata_helper_func = metadata_helper_function_map[type];
-    return ((this->*metadata_helper_func)(metadata, hnd, in, nullptr, nullptr));
+    YAS_SNAP_META_HELPER_TABLE;
+    MetadataHelper metadata_helper_func = kHelperTable[slot];
+    return (this->*metadata_helper_func)(metadata, hnd, in, nullptr, nullptr);
   } else {
-    DLOGE("%s Unable to find the metadata type %d", static_cast<int>(type));
+    DLOGE("%s Unable to find the metadata type %d", __FUNCTION__, static_cast<int>(type));
     return Error::UNSUPPORTED;
   }
 }
@@ -1500,39 +1541,20 @@ Error SnapMetadataManager::Set(SnapHandleInternal *hnd,
 void SnapMetadataManager::SetMetadataState(SnapMetadata *metadata,
                                            vendor_qti_hardware_display_common_MetadataType type,
                                            bool metadata_state) {
-  int metadata_type = static_cast<int>(type);
-  if (IS_VENDOR_METADATA_TYPE(metadata_type)) {
-    if (GET_VENDOR_METADATA_STATUS_INDEX(metadata_type) < METADATA_SET_SIZE) {
-      metadata->isVendorMetadataSet[GET_VENDOR_METADATA_STATUS_INDEX(metadata_type)] =
-          metadata_state;
-      if (type == vendor_qti_hardware_display_common_MetadataType::SMPTE2094_10) {
-        metadata->isVendorMetadataSet[GET_VENDOR_METADATA_STATUS_INDEX(static_cast<int>(
-            vendor_qti_hardware_display_common_MetadataType::CUSTOM_CONTENT_METADATA))] =
-            metadata_state;
-      }
-    }
-  } else {
-    if (GET_STANDARD_METADATA_STATUS_INDEX(metadata_type) < METADATA_SET_SIZE) {
-      metadata->isStandardMetadataSet[GET_STANDARD_METADATA_STATUS_INDEX(metadata_type)] =
-          metadata_state;
-    }
-  }
+  yasvara_snap_meta_set_state(reinterpret_cast<uint8_t *>(metadata->isStandardMetadataSet),
+                              METADATA_SET_SIZE,
+                              reinterpret_cast<uint8_t *>(metadata->isVendorMetadataSet),
+                              METADATA_SET_SIZE, static_cast<int32_t>(type),
+                              metadata_state ? 1 : 0);
 }
 
 bool SnapMetadataManager::GetMetadataStateInternal(SnapMetadata *metadata,
                                            vendor_qti_hardware_display_common_MetadataType type) {
-  int metadata_type = static_cast<int>(type);
-
-  if (IS_VENDOR_METADATA_TYPE(metadata_type)) {
-    if (GET_VENDOR_METADATA_STATUS_INDEX(metadata_type) < METADATA_SET_SIZE) {
-      return metadata->isVendorMetadataSet[GET_VENDOR_METADATA_STATUS_INDEX(metadata_type)];
-    }
-  } else {
-    if (GET_STANDARD_METADATA_STATUS_INDEX(metadata_type) < METADATA_SET_SIZE) {
-      return metadata->isStandardMetadataSet[GET_STANDARD_METADATA_STATUS_INDEX(metadata_type)];
-    }
-  }
-  return false;
+  return yasvara_snap_meta_get_state_raw(
+             reinterpret_cast<const uint8_t *>(metadata->isStandardMetadataSet),
+             METADATA_SET_SIZE,
+             reinterpret_cast<const uint8_t *>(metadata->isVendorMetadataSet),
+             METADATA_SET_SIZE, static_cast<int32_t>(type)) != 0;
 }
 
 
@@ -1543,26 +1565,23 @@ Error SnapMetadataManager::GetMetadataState(SnapHandleInternal *hnd,
     return Error::UNSUPPORTED;
   }
 
-  auto ret = Error::BAD_VALUE;
-
   SnapMetadata *metadata = reinterpret_cast<SnapMetadata *>(hnd->base_metadata());
   if (metadata == nullptr) {
     DLOGE("%s: Invalid metadata address", __FUNCTION__);
-    return ret;
+    return Error::BAD_VALUE;
   }
 
-  bool is_settable = false;
-  ret = IsMetadataTypeSettable(type, &is_settable);
-  if (ret == Error::BAD_VALUE) {
-    *out = false;
-    return ret;
-  } else if (is_settable && !GetMetadataStateInternal(metadata, type)) {
-    *out = false;
-    return Error::NONE;
+  uint8_t state = 0;
+  int32_t rc = yasvara_snap_meta_get_state(
+      reinterpret_cast<const uint8_t *>(metadata->isStandardMetadataSet), METADATA_SET_SIZE,
+      reinterpret_cast<const uint8_t *>(metadata->isVendorMetadataSet), METADATA_SET_SIZE,
+      static_cast<int32_t>(type), &state);
+  *out = (state != 0);
+  if (rc == YAS_SNAP_META_ERR_BAD_VALUE) {
+    DLOGW("Metadata type %d not found in metadatatype traits map", static_cast<int>(type));
+    return Error::BAD_VALUE;
   }
-
-  *out = true;
-  return Error::NONE;
+  return (rc == YAS_SNAP_META_OK) ? Error::NONE : Error::UNSUPPORTED;
 }
 
 Error SnapMetadataManager::GetFromBufferDescriptor(
@@ -1571,13 +1590,17 @@ Error SnapMetadataManager::GetFromBufferDescriptor(
     DLOGE("%s: Invalid output parameter", __FUNCTION__);
     return Error::UNSUPPORTED;
   }
-  if (metadata_helper_function_map.find(type) != metadata_helper_function_map.end()) {
-    MetadataHelper metadata_helper_func = metadata_helper_function_map[type];
-    return ((this->*metadata_helper_func)(nullptr, nullptr, nullptr, out, &desc));
+  const int32_t slot = yasvara_snap_meta_dispatch_slot(static_cast<int32_t>(type));
+  if (slot >= 0 && static_cast<uint32_t>(slot) < YAS_SNAP_META_SLOT_COUNT) {
+    YAS_SNAP_META_HELPER_TABLE;
+    MetadataHelper metadata_helper_func = kHelperTable[slot];
+    return (this->*metadata_helper_func)(nullptr, nullptr, nullptr, out, &desc);
   } else {
     return Error::UNSUPPORTED;
   }
 }
+
+#undef YAS_SNAP_META_HELPER_TABLE
 
 Error SnapMetadataManager::DumpBuffer(SnapHandleInternal *hnd) {
   (void)hnd;

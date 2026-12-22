@@ -12,6 +12,13 @@ cc_library_shared {
         "libvmmem",
         "libsync",
     ],
+    static_libs: [
+        "libyasvara_snap_meta_rs",
+        "libyasvara_snap_ubwc_rs",
+        "libyasvara_snap_constraints_rs",
+        "libyasvara_snap_handle_rs",
+        "libyasvara_snap_core_rs",
+    ],
     header_libs: [
         "libvmmem_headers",
         "display_intf_headers",
