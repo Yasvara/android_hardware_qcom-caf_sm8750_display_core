@@ -4,6 +4,7 @@
 #include "GraphicsConstraintProvider.h"
 
 #include <dlfcn.h>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iostream>

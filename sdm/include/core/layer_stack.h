@@ -71,6 +71,7 @@
 #include <utils/constants.h>
 #include <utils/fence.h>
 
+#include <atomic>
 #include <vector>
 #include <utility>
 #include <unordered_map>
@@ -468,6 +469,13 @@ struct LayerSolidFill {
 struct LayerBufferMap {
   std::unordered_map<uint64_t, std::unordered_map<uint32_t,
                                std::vector<std::shared_ptr<LayerBufferObject>>>> buffer_map;
+  uint64_t generation_id = NextGenerationId();
+
+ private:
+  static uint64_t NextGenerationId() {
+    static std::atomic<uint64_t> s_generation{1};
+    return s_generation.fetch_add(1, std::memory_order_relaxed);
+  }
 };
 
 /*! @brief This structure defines display layer object which contains layer properties and a drawing

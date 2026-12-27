@@ -144,7 +144,7 @@ enum HWPipeFlags {
   kDisplaySecure = 1 << 8,
   kCameraSecure = 1 << 9,
   kInterlaced = 1 << 10,
-  kUpdating = 1 < 11,
+  kUpdating = 1 << 11,
   kSolidFill = 1 << 12,
   kTonemap1d = 1 << 13,  // legacy tonemap flag - DMA
   kTonemap3d = 1 << 14,  // 3d gamut flag - VIG
